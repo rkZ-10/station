@@ -1,4 +1,5 @@
 """Self-check for station.py. Run: python test_station.py"""
+import unittest.mock as um
 import json, os, re, tempfile, threading, time, urllib.error, urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import station
@@ -117,6 +118,21 @@ assert os.path.exists(os.path.join(station.FILES, "x.pdf")) and not os.path.exis
 assert call("/api/file?name=evil.sh", raw=b"x", token="t0ken")[0] == 400
 call("/api/go", {"id": "1", "status": "done", "files": ["cv-1.pdf", "x-cover.pdf"]}, "t0ken")
 assert c.execute("select go_status, files from jobs where id='1'").fetchone()[1] == '["cv-1.pdf", "x-cover.pdf"]'
+# a run the PC stops reporting on fails by itself; a slow one it still reports on doesn't, and a late finish counts
+go_ = lambda: c.execute("select go_status from jobs where id='1'").fetchone()[0]
+call("/api/go", {"id": "1", "status": "running", "step": 2}, "t0ken")
+c.execute("update jobs set go_beat=1 where id='1'")
+station.drop_dead_runs(c)
+assert go_() == "running"  # this server has only just started
+with um.patch.object(station, "STARTED", 0):
+    call("/api/usage", {**none, "writing": "1"}, "t0ken")
+    station.drop_dead_runs(c)
+    assert go_() == "running"
+    c.execute("update jobs set go_beat=? where id='1'", (station.now() - 601,))
+    assert station.drop_dead_runs(c) == "1 cut off" and go_() == "error" and "cut off" in station.job_detail(c, "1")
+    assert json.loads(call("/api/work?only=go", token="t0ken")[1])["go"] == []  # no retry by itself
+call("/api/go", {"id": "1", "status": "done"}, "t0ken")
+assert go_() == "done"
 station.act(c, "2", "score")
 assert c.execute("select co_status from jobs where id='2'").fetchone()[0] == "queued"
 assert call("/logo/1")[0] == 404 and call("/files/x.pdf")[0] == 200
@@ -888,7 +904,7 @@ pub.shutdown(); pub.server_close(); prv.shutdown(); prv.server_close()
 # --- PC worker: career-ops' own pipeline, only this run's files, and no letter means not done
 os.environ.update(STATION_URL="http://x", WORKER_TOKEN="t0ken", CLAUDE_OFF="", CV_BUILDER="")
 import worker
-import io, unittest.mock as um
+import io
 with um.patch.object(worker.time, "sleep"), um.patch.object(worker.urllib.request, "urlopen") as uo:
     uo.side_effect = [urllib.error.URLError("refused"), io.StringIO('{"ok": 1}')]  # the server restarts mid-run
     assert worker.api("/api/go", {}) == {"ok": 1} and uo.call_count == 2
@@ -918,6 +934,10 @@ worker.claude, worker.pdf_problems, worker.METER.spent = career_ops, lambda p, c
 made("output/older-job.pdf", 60)
 jobn = {"id": "1", "url": "https://x/1", "company": "Acme", "title": "Data Scientist", "location": "", "seniority": "",
         "emp_type": "", "posted": "", "applicants": "", "jd": "x"}
+during = []
+with um.patch.object(worker, "go", lambda j: during.append(worker.WRITING[0])):
+    worker.make_cv(jobn)
+assert during == ["1"] and worker.WRITING == [None]
 worker.go(jobn)
 assert sent[-1][1]["status"] == "done" and sent[-1][1]["usd"] == 0.5, sent[-1]
 assert sorted(sent[-1][1]["files"]) == ["001-acme-cover.pdf", "cv-acme.pdf"] and asked[1].startswith("/career-ops cover 001-acme")

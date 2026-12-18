@@ -101,7 +101,7 @@ def db():
         if hasattr(m, "SCHEMA"):
             c.executescript(m.SCHEMA)
     for col in ("co_why text", "closed_at integer", "applied_at integer", "outcome text", "outcome_at integer",
-                "rounds integer", "go_step integer", "go_detail text", "salary text", "llm_calls:task text", "gone_at integer", "checked_at integer", "source text", "alerted_at integer", "skills text", "pay text", "go_usd real"):
+                "rounds integer", "go_step integer", "go_detail text", "salary text", "llm_calls:task text", "gone_at integer", "checked_at integer", "source text", "alerted_at integer", "skills text", "pay text", "go_usd real", "go_beat integer"):
         tbl, col = col.split(":") if ":" in col else ("jobs", col)  # columns added after the first deploy
         try:
             c.execute(f"alter table {tbl} add column {col}")
@@ -673,6 +673,7 @@ NET_STEPS = (  # (name, every seconds, step): the network side, run continuously
     ("pages", 60, lambda c: fetch_jobs(c, budget=120)),
     ("closed", 600, lambda c: check_closed(c, budget=120)),
     ("alerts", 60, lambda c: f"{alert_new(c)} pushed"),
+    ("cv runs", 60, lambda c: drop_dead_runs(c)),
 )
 
 
@@ -1801,6 +1802,7 @@ def salary_answers(c, budget=600):
 
 def save_usage(c, d):
     """Claude's token counts from the PC worker, replacing everything from d["since"] on."""
+    c.execute("update jobs set go_beat=? where id=? and go_status='running'", (now(), d.get("writing")))
     c.execute("begin")
     try:
         c.execute("delete from claude_use where at>=?", (d["since"],))
@@ -2012,10 +2014,24 @@ def save_go(c, d):
         return False
     files = [os.path.basename(f) for f in d.get("files") or []]
     step = d.get("step") if d["status"] == "running" else None  # progress only means something mid-run
-    c.execute("update jobs set go_usd=coalesce(?, go_usd), go_status=?, go_note=?, files=coalesce(?, files), go_step=?, go_detail=? where id=?",
+    c.execute("update jobs set go_usd=coalesce(?, go_usd), go_status=?, go_note=?, files=coalesce(?, files), go_step=?, go_detail=?, go_beat=? where id=?",
               (d.get("usd"), d["status"], str(d.get("note", ""))[:1000], json.dumps(files) if files else None,
-               int(step) if step else None, str(d.get("detail") or "")[:200] or None, str(d.get("id"))))
+               int(step) if step else None, str(d.get("detail") or "")[:200] or None, now(), str(d.get("id"))))
     return True
+
+
+STARTED = time.time()
+
+
+def drop_dead_runs(c, quiet=600):
+    """A CV run the PC stopped reporting on (it was turned off, or the worker died) is failed, never retried by itself."""
+    if STARTED > now() - quiet:  # this server was away itself: give the PC time to report first
+        return "waiting for the PC to report"
+    n = c.execute("update jobs set go_status='error', go_step=null, go_detail=null, go_note=? where go_status='running' "
+                  "and coalesce(go_beat, go_at, 0)<?",
+                  ("The run was cut off: your PC turned off or stopped responding. Create it again when the PC is on.",
+                   now() - quiet)).rowcount
+    return f"{n} cut off"
 
 
 def act(c, jid, a):

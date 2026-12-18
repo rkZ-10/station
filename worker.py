@@ -48,13 +48,16 @@ def room(since, scoring=False, need=CV_CALL):
     return spent + (SCORE_CALL if scoring else need) <= (SCORE_LIMIT if scoring else CV_LIMIT)
 
 
+WRITING = [None]  # the job whose CV is being made; reported every 20 s so Station can tell a slow run from a dead one
+
+
 def report_usage(hours=48):
     """Token counts for the Server page, every 20 s. The server replaces that window, so nothing counts twice."""
     meter = usage.Meter(METER.root, METER.workflow)  # its own: this runs in a thread beside the CV work
     while True:
         try:
             api("/api/usage", {**meter.report(time.time() - hours * 3600), "off": bool(os.environ.get("CLAUDE_OFF")),
-                               "cv_limit": CV_LIMIT, "score_limit": SCORE_LIMIT})
+                               "cv_limit": CV_LIMIT, "score_limit": SCORE_LIMIT, "writing": WRITING[0]})
         except Exception as e:  # the tracker must never stop a CV run
             print("usage report failed:", type(e).__name__, e)
         time.sleep(20)
@@ -318,6 +321,14 @@ def main():
             time.sleep(60)
 
 
+def make_cv(job):
+    WRITING[0] = job["id"]
+    try:
+        go(job)
+    finally:
+        WRITING[0] = None
+
+
 def cycle():
     work = api("/api/work")
     scoring = work["score"] and room(time.time() - 5 * 3600, scoring=True)  # else they wait, and so does this loop
@@ -326,14 +337,14 @@ def cycle():
         return False
     print(time.strftime("%Y-%m-%d %H:%M"), f"{len(work['score'])} to score, {len(work['go'])} CV requests")
     for job in work["go"]:  # you asked for these, so they go first
-        go(job)
+        make_cv(job)
     adzuna(work.get("adzuna", []))  # seconds each
     rest = threading.Thread(target=lambda: (linkedin(work.get("linkedin", {})), scoring and score(work["score"])))
     rest.start()
     while rest.is_alive():  # a CV request made during a long triage run starts within 30 s, alongside it
         rest.join(30)
         for job in api("/api/work?only=go")["go"]:
-            go(job)
+            make_cv(job)
     return True
 
 
