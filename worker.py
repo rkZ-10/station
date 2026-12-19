@@ -51,6 +51,13 @@ def room(since, scoring=False, need=CV_CALL):
 WRITING = [None]  # the job whose CV is being made; reported every 20 s so Station can tell a slow run from a dead one
 
 
+MINE = threading.local()  # .job is set only in the thread making a CV: scoring beside it is never stopped
+
+
+class Stopped(Exception):
+    """You pressed Stop on the CV being made."""
+
+
 def report_usage(hours=48):
     """Token counts for the Server page, every 20 s. The server replaces that window, so nothing counts twice."""
     meter = usage.Meter(METER.root, METER.workflow)  # its own: this runs in a thread beside the CV work
@@ -71,7 +78,10 @@ def api(path, data=None, raw=None):
     for left in (3, 2, 1, 0):  # a server restart must not lose a CV run that is nearly done; every route is safe to repeat
         try:
             with urllib.request.urlopen(req, timeout=120) as r:
-                return json.load(r)
+                got = json.load(r)
+            if isinstance(got, dict) and got.get("stop"):
+                raise Stopped
+            return got
         except urllib.error.HTTPError:
             raise  # the server answered: asking again won't change that
         except OSError:
@@ -82,7 +92,7 @@ def api(path, data=None, raw=None):
 
 def claude(prompt, extra, timeout, watch=None):
     """Run one headless Claude Code call in the career-ops folder; returns (ok, output).
-    watch(), if given, is called every 10 s while it runs (progress reporting)."""
+    watch(), if given, is called every 5 s while it runs (progress reporting)."""
     # The prompt goes in on stdin: several full job ads overflow Windows' 32k command-line limit.
     if os.environ.get("CLAUDE_OFF"):  # kill switch in .env: no Claude call of any kind
         return False, "Claude is switched off on this PC (CLAUDE_OFF in station/.env)"
@@ -92,6 +102,26 @@ def claude(prompt, extra, timeout, watch=None):
         return ok and not d.get("is_error"), d.get("result") or ""
     except ValueError:
         return False, out
+
+
+KILL = """$root = %d; $end = (Get-Date).AddSeconds(30)
+do {
+  $all = Get-CimInstance Win32_Process; $ids = @($root)
+  do { $n = $ids.Count; $ids += @($all | Where-Object { $ids -contains $_.ParentProcessId -and $ids -notcontains $_.ProcessId } | ForEach-Object ProcessId) } while ($ids.Count -gt $n)
+  $busy = $all | Where-Object { $ids -contains $_.ProcessId -and $_.Name -eq 'powershell.exe' }
+  if ($busy) { Start-Sleep -Milliseconds 200 }
+} while ($busy -and (Get-Date) -lt $end)
+$ids | ForEach-Object { Stop-Process -Id $_ -Force -ErrorAction SilentlyContinue }"""
+
+
+def end_run(p):
+    """Stop p and everything it started: killing only the builder would leave its Claude call running and charging.
+    A PowerShell step (Word making the PDF) may finish first; cut off halfway, Word stays open and locks the file."""
+    if os.name == "nt":
+        subprocess.run(["powershell", "-NoProfile", "-Command", KILL % p.pid], timeout=90,
+                       creationflags=subprocess.CREATE_NO_WINDOW)
+    if p.poll() is None:  # shortcut: elsewhere only p itself is ended, enough while p is claude; use a process group if not
+        p.kill()
 
 
 def run(cmd, stdin, timeout, watch=None):
@@ -108,14 +138,24 @@ def run(cmd, stdin, timeout, watch=None):
     t = threading.Thread(target=talk, daemon=True)
     t.start()
     while t.is_alive():
-        t.join(10)
+        t.join(5)
+        if getattr(MINE, "job", None) and t.is_alive():
+            try:
+                api("/api/go", {"id": MINE.job, "status": "alive"})
+            except Stopped:
+                end_run(p); t.join(30)
+                raise
+            except OSError as e:
+                print("could not ask about stopping:", e)
         if watch and t.is_alive():
             try:
                 watch()
+            except Stopped:
+                continue  # asked again, and ended, in the next round
             except Exception as e:  # progress is cosmetic: never let it break a run
                 print("progress update failed:", e)
         if time.time() > end and t.is_alive():
-            p.kill(); t.join(30)
+            end_run(p); t.join(30)
             return False, f"timed out after {timeout}s: {(out[0] or '')[-500:]}"
     return p.returncode == 0, out[0] or ""
 
@@ -322,11 +362,15 @@ def main():
 
 
 def make_cv(job):
-    WRITING[0] = job["id"]
+    WRITING[0] = MINE.job = job["id"]
+    start = time.time()
     try:
         go(job)
+    except Stopped:
+        print(job["id"], "stopped by you")
+        api("/api/go", {"id": job["id"], "status": "stopped", "usd": round(METER.spent(start), 4)})
     finally:
-        WRITING[0] = None
+        WRITING[0] = MINE.job = None
 
 
 def cycle():

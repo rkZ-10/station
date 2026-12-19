@@ -2010,6 +2010,16 @@ def save_score(c, d):
 
 
 def save_go(c, d):
+    """A CV run's report from the PC. The answer {"stop": true} tells it to end that run."""
+    st = (c.execute("select go_status from jobs where id=?", (str(d.get("id")),)).fetchone() or [None])[0]
+    if d.get("status") == "alive":  # "requested": stopped and asked for again, so the old run still has to end
+        return {"stop": st in ("stopped", "requested")}
+    if d.get("status") == "stopped":  # the PC ended it: what it had cost
+        c.execute("update jobs set go_usd=?, go_note=case when go_status='stopped' then ? else go_note end where id=?",
+                  (d.get("usd"), f"You stopped this run. It had used ${d.get('usd') or 0:.2f} of Claude at API prices.", str(d.get("id"))))
+        return {}
+    if st == "stopped":
+        return {"stop": True}
     if d.get("status") not in ("running", "done", "needs_input", "error"):
         return False
     files = [os.path.basename(f) for f in d.get("files") or []]
@@ -2049,6 +2059,10 @@ def act(c, jid, a):
         c.execute("update jobs set co_status='queued' where id=? and coalesce(co_status, 'error')='error'", (jid,))
     elif a == "close":  # you decided it isn't possible: out of every bucket and every queue
         c.execute("update jobs set closed_at=? where id=?", (now(), jid))
+        act(c, jid, "stop")
+    elif a == "stop":  # the PC asks every few seconds while it writes, and ends the run when it hears this
+        c.execute("update jobs set go_status='stopped', go_step=null, go_detail=null, go_note='You stopped this run.' "
+                  "where id=? and go_status in ('requested', 'running')", (jid,))
     elif a == "reopen":
         c.execute("update jobs set closed_at=null, gone_at=null, checked_at=? where id=?", (now(), jid))
     elif a == "hide":
@@ -2407,7 +2421,7 @@ def where(j):
 
 
 GO_TEXT = {"requested": "CV queued", "running": "writing CV…", "done": "CV ready", "needs_input": "needs your input",
-           "error": "CV run failed"}
+           "error": "CV run failed", "stopped": "CV stopped"}
 
 
 GO_STEPS = ("Evaluate", "Resume", "Cover letter", "Checks")  # the worker reports which one it is on
@@ -2525,18 +2539,20 @@ def job_detail(c, jid):
     primary, menu = [], []
     if j["closed_at"]:
         primary.append(form("reopen", "Reopen job"))
-    elif j["co_status"] == "scored" and j["go_status"] in (None, "error", "needs_input"):
+    elif j["co_status"] == "scored" and j["go_status"] in (None, "error", "needs_input", "stopped"):
         primary.append(form("go", "<span>Create CV + cover letter</span><i class=bar></i>", "go prog"))
     elif j["co_status"] == "scored" and j["go_status"] == "done":  # same queue as the first run; new files replace the old links
         menu.append(hold("go", "Regenerate CV + cover letter",
                          "the PC reruns career-ops (a few percent of a usage window) and the new files replace these"))
+    elif j["go_status"] in ("requested", "running"):
+        primary.append(form("stop", "Stop CV run" if j["go_status"] == "running" else "Cancel CV"))
     if j["co_status"] in (None, "error") and pv and not j["closed_at"]:
         menu.append(form("score", "Send to career-ops anyway"))
     applied_sw = (f'<form method=post action=/act data-ajax class=swf><input type=hidden name=id value="{jid_}">'
                   f'<button name=a value={"unapply" if j["applied_at"] else "applied"} class=sw role=switch '
                   f'aria-checked={"true" if j["applied_at"] else "false"}><i></i><span>Applied</span></button></form>')
     if not j["closed_at"] and not j["applied_at"]:
-        menu.append(hold("close", "Close job", "it moves to Closed and nothing more is done on it"))
+        menu.append(form("close", "Close job"))  # a plain click: Reopen undoes it
     closed = (f'<p class=warn>The employer stopped accepting applications (noticed {datetime.fromtimestamp(j["gone_at"]):%d %b %H:%M}).</p>'
               if j["gone_at"] else
               f'<p class=wait>You closed this job on {datetime.fromtimestamp(j["closed_at"]):%d %b %H:%M}.</p>' if j["closed_at"] else "")
@@ -2971,7 +2987,7 @@ class Handler(BaseHTTPRequestHandler):
             if u.path == "/notify":
                 stored = ingest_notification(c, data)
                 return self.send(200, json.dumps({"ok": True, "stored": stored}), "application/json")
-            if u.path == "/act" and data.get("a") in ("go", "score", "hide", "close", "reopen", "applied", "unapply"):
+            if u.path == "/act" and data.get("a") in ("go", "stop", "score", "hide", "close", "reopen", "applied", "unapply"):
                 act(c, data.get("id"), data["a"])
                 return self.send(303, "", headers={"Location": "/jobs"})
             if u.path == "/sources" and data.get("a") in ("add", "remove"):
@@ -2984,9 +3000,9 @@ class Handler(BaseHTTPRequestHandler):
             if u.path in ("/api/score", "/api/go", "/api/adzuna", "/api/linkedin", "/api/usage"):
                 if not self.worker_ok():
                     return self.send(401, "Unauthorized")
-                {"/api/score": save_score, "/api/go": save_go, "/api/adzuna": save_adzuna,
+                out = {"/api/score": save_score, "/api/go": save_go, "/api/adzuna": save_adzuna,
                  "/api/linkedin": save_linkedin, "/api/usage": save_usage}[u.path](c, data)
-                return self.send(200, "{}", "application/json")
+                return self.send(200, json.dumps(out if isinstance(out, dict) else {}), "application/json")
         self.send(404, "Not found")
 
     def log_message(self, *args):
@@ -3208,7 +3224,7 @@ dialog.pick input{width:100%;font:inherit;padding:6px 10px;border:1px solid var(
 .dpane.in,.jv.in{animation:handoff .26s cubic-bezier(.2,.8,.2,1)}@keyframes handoff{from{opacity:0;transform:translateY(6px)}}
 .keys{display:flex;flex-wrap:wrap;gap:6px;margin:12px 0 0}.keys .badge{font-size:12px}.badge.done,.badge.live{color:var(--good);border-color:currentColor}
 .badge.bad,.badge.error,.badge.needs_input{color:var(--bad);border-color:currentColor}
-.jv .acts{margin-top:14px;gap:8px}.jv .acts form{margin:0}h4.sr{position:absolute;width:1px;height:1px;overflow:hidden;clip:rect(0 0 0 0)}
+.jv .acts{margin-top:14px;gap:8px;position:relative;z-index:2}.jv .acts form{margin:0}h4.sr{position:absolute;width:1px;height:1px;overflow:hidden;clip:rect(0 0 0 0)}
 .jv h4{margin:16px 0 6px;font-size:14px}.jv p{font-size:14px;line-height:1.55}
 .srch{display:inline-flex;align-items:center;height:34px;width:34px;border:1px solid var(--line);border-radius:999px;background:var(--card);
  overflow:hidden;margin:4px 0 6px;transition:width .38s cubic-bezier(.3,1.2,.4,1),border-color .2s}
@@ -3431,7 +3447,9 @@ if(!o.quiet){if(!dlg.open){dlg.innerHTML=shell(a);shown=morph(a,()=>dlg.showModa
 const u=new URL(location);u.searchParams.set('job',id);history.replaceState(null,'',u);
 let r;try{r=await fetch('/job/'+encodeURIComponent(id))}catch(e){return}if(my!==seq)return;
 if(!r.ok){$('.skel',dlg)?.replaceWith(Object.assign(document.createElement('p'),{className:'muted',textContent:'This job is no longer here.'}));return}
-const t=await r.text();await shown;if(my!==seq||!dlg.open)return;const top=dlg.scrollTop,tab=o.quiet&&$('.dtabs button[aria-selected=true]',dlg)?.dataset.t;dlg.innerHTML=t;
+const t=await r.text();await shown;if(my!==seq||!dlg.open)return;
+if(o.quiet&&$('.menu:not([hidden]),.holding',dlg)){clearTimeout(window.liveT);window.liveT=setTimeout(()=>{if(cur===id)open1(id,{quiet:true})},2000);return}  // never pull an open menu away
+const top=dlg.scrollTop,tab=o.quiet&&$('.dtabs button[aria-selected=true]',dlg)?.dataset.t;dlg.innerHTML=t;
 if(o.quiet)dlg.scrollTop=top;else $$('.keys,.acts,.dtabs,.dpane:not([hidden]),.warn,.wait',dlg).forEach(x=>x.classList.add('in'));wire(dlg,tab);
 clearTimeout(window.liveT);if(t.includes('data-live'))window.liveT=setTimeout(()=>{if(cur===id)open1(id,{quiet:true})},10000)}
 function closeJob(fast){if(!dlg.open)return;const a=tileOf(cur);cur=null;seq++;clearTimeout(window.liveT);
@@ -3465,7 +3483,7 @@ addEventListener('keydown',e=>{if(e.key==='Escape')$$('.menu').forEach(x=>x.hidd
 let holdT;const startHold=b=>{b.classList.add('holding');holdT=setTimeout(()=>{b.classList.remove('holding');b.classList.add('held');
 const f=b.form;f.dataset.ok=1;f.requestSubmit(b)},1200)},stopHold=b=>{clearTimeout(holdT);b&&b.classList.remove('holding')};
 document.addEventListener('pointerdown',e=>{const b=e.target.closest('button.hold');if(b){e.preventDefault();startHold(b)}});
-['pointerup','pointerleave','pointercancel'].forEach(t=>document.addEventListener(t,e=>{const b=e.target.closest&&e.target.closest('button.hold');if(b)stopHold(b)},true));
+['pointerup','pointerleave','pointercancel'].forEach(t=>document.addEventListener(t,e=>{const b=e.target.closest&&e.target.closest('button.hold');if(b&&(t!=='pointerleave'||e.target===b))stopHold(b)},true));
 document.addEventListener('keydown',e=>{const b=e.target.closest&&e.target.closest('button.hold');if(b&&(e.key==='Enter'||e.key===' ')){e.preventDefault();if(!e.repeat)startHold(b)}});
 document.addEventListener('keyup',e=>{const b=e.target.closest&&e.target.closest('button.hold');if(b)stopHold(b)});
 // magnetic button
@@ -3481,7 +3499,7 @@ if(f.matches('[data-hold]')&&!f.dataset.ok)return;delete f.dataset.ok;const b=e.
 if(b&&b.classList.contains('sw')){b.setAttribute('aria-checked',b.getAttribute('aria-checked')!=='true');b.classList.add('sq');setTimeout(()=>b.classList.remove('sq'),360)}
 if(b&&b.classList.contains('prog')){b.classList.add('run');$('span',b).textContent='Sending to your PC…'}
 $$('.menu').forEach(x=>x.hidden=true);
-try{const r=await fetch(f.action,{method:'POST',body:new URLSearchParams(fd)});await refresh(await (await fetch(location.href)).text())}catch(err){location.reload();return}
+try{const r=await fetch(f.action,{method:'POST',body:new URLSearchParams(fd)});if(!r.ok)alert(`That didn't go through (error ${r.status}). Nothing was changed.`);await refresh(await (await fetch(location.href)).text())}catch(err){location.reload();return}
 if(cur)open1(cur,{quiet:true})});
 async function refresh(html){const d=new DOMParser().parseFromString(html,'text/html');if(!$('.jlist',d))return;VT(()=>{
 const t=$('.tiles',d);if(t&&$('.tiles'))$('.tiles').replaceWith(t);

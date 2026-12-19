@@ -107,6 +107,8 @@ none = {"since": 0, "rows": [], "runs": []}
 assert call("/api/usage", none)[0] == 401 and call("/api/usage", none, "t0ken")[0] == 200
 assert call("/api/score", {"id": "1", "verdict": "PASS", "score": 4.1, "reason": "fits"}, "t0ken")[0] == 200
 assert call("/act", {"id": "1", "a": "go"}, origin="http://evil.example")[0] == 403
+offered = set(re.findall(r'(?:form|hold)\("(\w+)"', open(station.__file__, encoding="utf-8").read()))
+assert {"go", "stop", "close"} <= offered and all(call("/act", {"id": "none", "a": a})[0] == 200 for a in offered), offered  # every button works
 station.act(c, "2", "go")  # not scored by career-ops: no CV run
 station.act(c, "1", "go")
 assert [j["id"] for j in json.loads(call("/api/work", token="t0ken")[1])["go"]] == ["1"]
@@ -133,6 +135,24 @@ with um.patch.object(station, "STARTED", 0):
     assert json.loads(call("/api/work?only=go", token="t0ken")[1])["go"] == []  # no retry by itself
 call("/api/go", {"id": "1", "status": "done"}, "t0ken")
 assert go_() == "done"
+# Stop: the popup offers it, the PC hears it on its next question, and late reports can't undo it
+put = lambda **d: json.loads(call("/api/go", {"id": "1", **d}, "t0ken")[1])
+station.act(c, "1", "go")
+assert "Cancel CV" in station.job_detail(c, "1") and put(status="running", step=2) == {} and put(status="alive") == {"stop": False}
+assert "Stop CV run" in station.job_detail(c, "1") and call("/act", {"id": "1", "a": "stop"})[0] == 200
+assert go_() == "stopped" and put(status="alive") == put(status="running", step=3) == put(status="done") == {"stop": True}
+assert put(status="stopped", usd=.37) == {} and go_() == "stopped"
+d_ = station.job_detail(c, "1")
+assert "It had used $0.37" in d_ and "Create CV + cover letter" in d_ and "Stop CV run" not in d_
+station.act(c, "1", "go")
+assert put(status="alive") == {"stop": True} and put(status="stopped", usd=.1) == {} and go_() == "requested"  # the new request stays
+station.act(c, "1", "close")
+assert go_() == "stopped"  # closing a job ends its run too
+station.act(c, "1", "reopen")
+station.act(c, "1", "stop")
+call("/api/go", {"id": "1", "status": "done"}, "t0ken")
+assert go_() == "stopped"
+c.execute("update jobs set go_status='done', go_note=null, go_usd=null where id='1'")
 station.act(c, "2", "score")
 assert c.execute("select co_status from jobs where id='2'").fetchone()[0] == "queued"
 assert call("/logo/1")[0] == 404 and call("/files/x.pdf")[0] == 200
@@ -938,6 +958,26 @@ during = []
 with um.patch.object(worker, "go", lambda j: during.append(worker.WRITING[0])):
     worker.make_cv(jobn)
 assert during == ["1"] and worker.WRITING == [None]
+# Stop ends the run with everything it started, and only in the thread making the CV
+import subprocess, sys
+pids = os.path.join(tmp, "pid")
+nest = [sys.executable, "-c", f"import subprocess,sys;p=subprocess.Popen([sys.executable,'-c','import time;time.sleep(60)']);"
+        f"open({pids!r},'w').write(str(p.pid));p.wait()"]
+def tell(path, data=None, raw=None):
+    sent.append((path, data))
+    if data["status"] == "alive" and os.path.exists(pids):
+        raise worker.Stopped
+def gone(pid):
+    if os.name != "nt":
+        return True
+    return str(pid) not in subprocess.run(["tasklist", "/FI", f"PID eq {pid}"], capture_output=True, text=True).stdout
+with um.patch.object(worker, "api", tell), um.patch.object(worker, "go", lambda j: worker.run(nest, "", 60)):
+    t0 = time.time()
+    worker.make_cv(jobn)
+assert time.time() - t0 < 45 and gone(open(pids).read()), "the inner process must end too"
+assert sent[-1][1] == {"id": "1", "status": "stopped", "usd": .5} and worker.MINE.job is None, sent[-1]
+with um.patch.object(worker, "api", tell):
+    assert worker.run([sys.executable, "-c", "import time;time.sleep(6);print('scored')"], "", 60) == (True, "scored\n")
 worker.go(jobn)
 assert sent[-1][1]["status"] == "done" and sent[-1][1]["usd"] == 0.5, sent[-1]
 assert sorted(sent[-1][1]["files"]) == ["001-acme-cover.pdf", "cv-acme.pdf"] and asked[1].startswith("/career-ops cover 001-acme")
