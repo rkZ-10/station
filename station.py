@@ -5,9 +5,9 @@ plus live monitoring of the phone it runs on. One SQLite file, one process.
 Usage: python station.py serve | collect | digest | watchdog
 Standard library only, so it runs on Termux with just `pkg install python`.
 """
-import base64, io, zipfile, email, email.header, email.utils, html, imaplib, json, os, re, sqlite3, sys, time
+import base64, io, zipfile, email, email.header, email.utils, html, json, os, re, sqlite3, sys, time
 import socket, threading, urllib.error, urllib.parse, urllib.request
-import access, importlib, monitor
+import access, importlib, mail_source, monitor
 socket.setdefaulttimeout(60)
 from collections import Counter, defaultdict
 from datetime import datetime, timedelta
@@ -160,34 +160,57 @@ def add_job(c, jid, alert):
               (jid, f"https://www.linkedin.com/jobs/view/{jid}/", alert, now()))
 
 
-def collect_alerts(c):
-    accounts = gmail_accounts()
-    if not accounts:
-        return "skipped: set GMAIL_ACCOUNTS"
-    days, out = int(env("GMAIL_DAYS", "14")), []
-    for user, pw in accounts:
+def mailboxes():
+    """(address, connect) for each Gmail account; connect() is the only part that touches the network."""
+    return [(user, lambda user=user, pw=pw: mail_source.ImapMailbox(user, pw)) for user, pw in gmail_accounts()]
+
+
+def no_mailbox_hint():
+    return "skipped: set GMAIL_ACCOUNTS"
+
+
+def read_each_mailbox(c, read):
+    """Opens each account and calls read(box); one account's error never hides the others.
+    Returns the status parts: read's non-empty text, or "<address>: error: <Type>: <message>"."""
+    parts = []
+    for address, connect in mailboxes():
+        key, at = f"mail:{address}", now()
         try:
-            m = imaplib.IMAP4_SSL("imap.gmail.com")
-            m.login(user, pw)
-            m.select("INBOX", readonly=True)  # BODY.PEEK below never marks mail as read
-            _, data = m.search(None, "X-GM-RAW", f'"{ALERT_QUERY} newer_than:{days}d"')
-            new = 0
-            for num in data[0].split():
-                _, h = m.fetch(num, "(BODY.PEEK[HEADER.FIELDS (MESSAGE-ID)])")
-                mid = (email.message_from_bytes(h[0][1]).get("Message-ID") or f"{user}:{num.decode()}").strip()
-                if c.execute("select 1 from mails where id=?", (mid,)).fetchone():
-                    continue
-                _, raw = m.fetch(num, "(BODY.PEEK[])")
-                msg = email.message_from_bytes(raw[0][1])
-                for jid in job_ids(plain_body(msg)):
-                    add_job(c, jid, decode(msg.get("Subject"))[:200])
-                    new += 1
-                c.execute("insert into mails values(?)", (mid,))
-            m.logout()
-            out.append(f"{user}: {new} new jobs")
-        except Exception as e:  # one bad password must not hide the other inboxes
-            out.append(f"{user}: error: {type(e).__name__}: {e}")
-    return "; ".join(out)
+            with connect() as box:
+                part = read(box)
+            meta(c, key, {"at": at, "ok_at": at, "err": None})
+        except Exception as e:  # one bad password or lapsed sign-in must not hide the other inboxes
+            part = f"{address}: error: {type(e).__name__}: {e}"
+            meta(c, key, {**(meta(c, key) or {}), "at": at, "err": f"{type(e).__name__}: {e}"[:200]})
+        if part:
+            parts.append(part)
+    return parts
+
+
+def mail_status(c):
+    """For the Server page's Job sources table: each mailbox's last read and any error."""
+    return [{"name": r["key"][len("mail:"):], "type": "gmail", **json.loads(r["value"])}
+            for r in c.execute("select key, value from meta where key like 'mail:%' order by key")]
+
+
+def collect_alerts(c):
+    if not mailboxes():
+        return no_mailbox_hint()
+    days = int(env("GMAIL_DAYS", "14"))
+
+    def read(box):
+        new = 0
+        for ref in box.search(f"{ALERT_QUERY} newer_than:{days}d"):
+            if c.execute("select 1 from mails where id=?", (ref.message_id,)).fetchone():
+                continue
+            msg = box.fetch(ref)
+            for jid in job_ids(plain_body(msg)):
+                add_job(c, jid, decode(msg.get("Subject"))[:200])
+                new += 1
+            c.execute("insert into mails values(?)", (ref.message_id,))
+        return f"{box.address}: {new} new jobs"
+
+    return "; ".join(read_each_mailbox(c, read))
 
 
 # ---------- LinkedIn's public job page ----------
@@ -2150,34 +2173,25 @@ def collect_replies(c, budget=900):
             c.execute("insert into replies values(?,?,?,?,?,?,?,?)", (key, j["id"], at, *got, thread, source, subject[:200]))
             new += got[0] != "unrelated"
 
-    for user, pw in gmail_accounts():
-        try:
-            m = imaplib.IMAP4_SSL("imap.gmail.com")
-            m.login(user, pw)
-            m.select("INBOX", readonly=True)
-            for j in jobs:
-                name = re.sub(r'["\\]', "", j["company"])
-                since = datetime.fromtimestamp(j["applied_at"]).strftime("%Y/%m/%d")
-                q = f'\\"{name}\\" after:{since} -from:jobalerts-noreply@linkedin.com'
-                _, data = m.search(None, "X-GM-RAW", f'"{q}"')
-                for num in data[0].split():
-                    _, h = m.fetch(num, "(X-GM-THRID BODY.PEEK[HEADER.FIELDS (MESSAGE-ID)])")
-                    mid = (email.message_from_bytes(h[0][1]).get("Message-ID") or f"{user}:{num.decode()}").strip()
-                    if c.execute("select 1 from replies where id=?", (f"{mid}|{j['id']}",)).fetchone():
-                        continue
-                    thread = (re.search(rb"X-GM-THRID (\d+)", h[0][0]) or [b"", mid.encode()])[1].decode()
-                    _, raw = m.fetch(num, "(BODY.PEEK[])")
-                    msg = email.message_from_bytes(raw[0][1])
-                    try:
-                        at = int(email.utils.parsedate_to_datetime(msg.get("Date")).timestamp())
-                    except (TypeError, ValueError):
-                        at = now()
-                    subject, sender = decode(msg.get("Subject")), decode(msg.get("From"))
-                    add(f"{mid}|{j['id']}", j, at, f"From: {sender}\nSubject: {subject}\n\n{plain_body(msg)}",
-                        thread, "email", subject, f"{sender} {subject}")
-            m.logout()
-        except Exception as e:  # one bad password must not hide the other inboxes
-            out.append(f"{user}: error: {type(e).__name__}: {e}")
+    def read(box):
+        for j in jobs:
+            name = re.sub(r'["\\]', "", j["company"])
+            since = datetime.fromtimestamp(j["applied_at"]).strftime("%Y/%m/%d")
+            for ref in box.search(f'"{name}" after:{since} -from:jobalerts-noreply@linkedin.com'):
+                key = f"{ref.message_id}|{j['id']}"
+                if c.execute("select 1 from replies where id=?", (key,)).fetchone():
+                    continue
+                msg = box.fetch(ref)
+                try:
+                    at = int(email.utils.parsedate_to_datetime(msg.get("Date")).timestamp())
+                except (TypeError, ValueError):
+                    at = now()
+                subject, sender = decode(msg.get("Subject")), decode(msg.get("From"))
+                add(key, j, at, f"From: {sender}\nSubject: {subject}\n\n{plain_body(msg)}",
+                    ref.thread, "email", subject, f"{sender} {subject}")
+        return ""
+
+    out += read_each_mailbox(c, read)
     for j in jobs:  # phone notifications, e.g. LinkedIn's; Gmail's own are already read above
         like = f"%{j['company']}%"
         for n in c.execute("select * from notifications where at>=? and app!='com.google.android.gm' "
@@ -2922,7 +2936,7 @@ class Handler(BaseHTTPRequestHandler):
                 frag = job_detail(c, urllib.parse.unquote(u.path[5:]))
                 return self.send(200 if frag else 404, frag or "Not found")
             if u.path == "/api/stats":
-                return self.send(200, json.dumps({**monitor.snapshot(c), "gemma": gemma_status(c), "claude_seen": meta(c, "claude_seen"), "sources": sources_status(c),
+                return self.send(200, json.dumps({**monitor.snapshot(c), "gemma": gemma_status(c), "claude_seen": meta(c, "claude_seen"), "sources": sources_status(c) + mail_status(c),
                                   "calib": {k: v for k, v in (meta(c, "calib") or {}).items() if k != "live"} | {
                                       "table": ((meta(c, "calib") or {}).get("live") or {}).get("table", [])}, "li": li_gate()}), "application/json",
                                  {"Cache-Control": "no-store"})

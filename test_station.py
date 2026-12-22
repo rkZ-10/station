@@ -323,28 +323,30 @@ station.act(c, "1", "unapply")
 assert c.execute("select applied_at, outcome from jobs where id='1'").fetchone()[:] == (None, None)
 assert not c.execute("select 1 from replies where job_id='1'").fetchone()
 # --- Gmail: IMAP and API mailboxes, sign-in, refresh
-import imaplib
+import mail_source
 saved_env = {k: os.environ.get(k) for k in ("GMAIL_AUTH", "GMAIL_ACCOUNTS", "GMAIL_USER", "GMAIL_APP_PASSWORD", "GOOGLE_CLIENT_FILE")}
 for k in saved_env:
     os.environ.pop(k, None)
 THREAD = 1789012345678901234  # one Gmail thread: X-GM-THRID over IMAP, the same number in hex over the API
 APPLIED = int(datetime(2026, 11, 2, 12).timestamp())  # noon, so the date is 2026/11/02 in any time zone
 def mail(mid, sender, subject, body, company=None):
-    return {"mid": mid, "company": company, "raw": (f"Message-ID: <{mid}>\r\nFrom: {sender}\r\nSubject: {subject}\r\n"
+    head = f"Message-ID: <{mid}>\r\n" if mid else ""
+    return {"mid": mid, "company": company, "head": f"{head}\r\n".encode(), "raw": (f"{head}From: {sender}\r\nSubject: {subject}\r\n"
             f"Date: Tue, 03 Nov 2026 09:00:00 +0000\r\n\r\n{body}\r\n").encode()}
 LI = "LinkedIn Job Alerts <jobalerts-noreply@linkedin.com>"
 MAIL = [mail("alert1@li", LI, "Data Analyst: new job", "https://www.linkedin.com/comm/jobs/view/5000000001/"),
         mail("alert2@li", LI, "Data Analyst: new job", "https://www.linkedin.com/comm/jobs/view/5000000002/"),
+        mail(None, LI, "Data Analyst: new job", "https://www.linkedin.com/comm/jobs/view/5000000003/"),  # no Message-ID
         mail("reply1@initech", "Initech Careers <careers@initech.example>", "Interview invitation: Initech",
              "We would like to invite you to an interview.", "Initech")]
 def wanted(query):  # what Gmail would find: the alerts, or the mail naming an applied company
     alerts = "jobalerts-noreply@linkedin.com OR" in query
     return [i for i, m in enumerate(MAIL) if (m["company"] is None) == alerts and (alerts or m["company"] in query)]
 class FakeImap:
-    searches, bodies = [], []
+    searches, bodies, logouts = [], [], []
     def __init__(self, host): assert host == "imap.gmail.com"
     def login(self, user, pw):
-        if pw == "wrong": raise imaplib.IMAP4.error("[AUTHENTICATIONFAILED] Invalid credentials")
+        if pw == "wrong": raise mail_source.imaplib.IMAP4.error("[AUTHENTICATIONFAILED] Invalid credentials")
     def select(self, box, readonly=False): assert (box, readonly) == ("INBOX", True)  # read-only: nothing marked read
     def search(self, charset, *args):
         FakeImap.searches.append(args)
@@ -354,19 +356,20 @@ class FakeImap:
         if what == "(BODY.PEEK[])":
             FakeImap.bodies.append(m["mid"])
             return "OK", [(f"{int(num)} (BODY[] {{{len(m['raw'])}}}".encode(), m["raw"]), b")"]
-        head = f"Message-ID: <{m['mid']}>\r\n\r\n".encode()
+        head = m["head"]
         thrid = f"X-GM-THRID {THREAD} " if "X-GM-THRID" in what else ""
         return "OK", [(f"{int(num)} ({thrid}BODY[HEADER.FIELDS (MESSAGE-ID)] {{{len(head)}}}".encode(), head), b")"]
-    def logout(self): pass
+    def logout(self): FakeImap.logouts.append(1)
 with um.patch.object(station, "DB", os.path.join(tmp, "gmail.db")):
     gc = station.db()
+assert station.collect_alerts(gc) == "skipped: set GMAIL_ACCOUNTS"  # imap is the default; no accounts, no mail read
 os.environ["GMAIL_ACCOUNTS"] = "a@example.com:app pw"
-with um.patch.object(imaplib, "IMAP4_SSL", FakeImap):
+with um.patch.object(mail_source.imaplib, "IMAP4_SSL", FakeImap):
     # IMAP alerts: today's X-GM-RAW string, jobs added, mails rows written
-    assert station.collect_alerts(gc) == "a@example.com: 2 new jobs"
+    assert station.collect_alerts(gc) == "a@example.com: 3 new jobs" and len(FakeImap.logouts) == 1
     assert FakeImap.searches[-1] == ("X-GM-RAW", '"from:(jobalerts-noreply@linkedin.com OR jobs-noreply@linkedin.com) newer_than:14d"')
-    assert {r[0] for r in gc.execute("select id from jobs")} == {"5000000001", "5000000002"}
-    assert {r[0] for r in gc.execute("select id from mails")} == {"<alert1@li>", "<alert2@li>"}
+    assert {r[0] for r in gc.execute("select id from jobs")} == {"5000000001", "5000000002", "5000000003"}
+    assert {r[0] for r in gc.execute("select id from mails")} == {"<alert1@li>", "<alert2@li>", "a@example.com:3"}  # no header: address and key
     # IMAP alerts: a second run adds nothing and downloads no body
     FakeImap.bodies.clear()
     assert station.collect_alerts(gc) == "a@example.com: 0 new jobs" and FakeImap.bodies == []
@@ -382,8 +385,14 @@ with um.patch.object(imaplib, "IMAP4_SSL", FakeImap):
     gc.execute("delete from mails"); gc.execute("delete from jobs where id like '5%'")
     os.environ["GMAIL_ACCOUNTS"] = "bad@example.com:wrong,a@example.com:app pw"
     got = station.collect_alerts(gc)
-    assert got == "bad@example.com: error: error: [AUTHENTICATIONFAILED] Invalid credentials; a@example.com: 2 new jobs", got
+    assert got == "bad@example.com: error: error: [AUTHENTICATIONFAILED] Invalid credentials; a@example.com: 3 new jobs", got
     assert station.collect_replies(gc) == "bad@example.com: error: error: [AUTHENTICATIONFAILED] Invalid credentials; 0 new replies"
+    with mail_source.ImapMailbox("a@example.com", "app pw") as box:  # IMAP quoting escapes backslashes and quotes
+        box.search('x\\y "z"')
+    assert FakeImap.searches[-1] == ("X-GM-RAW", '"x\\\\y \\"z\\""')
+    rows = {r["name"]: r for r in station.mail_status(gc)}  # each mailbox's last read, for the Server page
+    assert rows["bad@example.com"]["err"] == "error: [AUTHENTICATIONFAILED] Invalid credentials" and not rows["bad@example.com"].get("ok_at")
+    assert rows["a@example.com"]["err"] is None and rows["a@example.com"]["ok_at"] >= rows["a@example.com"]["at"] - 1
 for k, v in saved_env.items():  # later sections see the environment they had before
     if v is None:
         os.environ.pop(k, None)

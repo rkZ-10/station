@@ -418,7 +418,7 @@ test suite has a minimal example.
 | Symptom | Try |
 |---|---|
 | Dashboard won't open | Is `serve` running? Does `STATION_HOST` match the address you're opening? With Tailscale, is it connected on both devices? Check `log.txt`. |
-| No jobs appear | Check `GMAIL_ACCOUNTS` and that you get LinkedIn job alerts. The Server page's *Job sources* card shows each source's last error. |
+| No jobs appear | Check `GMAIL_ACCOUNTS` and that you get LinkedIn job alerts. The Server page's *Job sources* card shows each source's and each mailbox's last error. |
 | Scores never arrive | Is `llama-server` running? `curl 127.0.0.1:8087/health` should answer. On a phone, the model pauses below 20% battery when unplugged, or above 42 °C. |
 | No career-ops scores | The PC must be on and logged in. Run `python worker.py` by hand to see the error, and check `worker.log`. |
 | "LinkedIn paused" | LinkedIn refused a request. Station waits, and the PC worker relays requests meanwhile. Nothing to do. |
@@ -441,6 +441,7 @@ test suite has a minimal example.
 |---|---|
 | `station.py` | The server: collectors, scoring, salary engine, pages and API |
 | `access.py` | Checks the Cloudflare login for an optional public address |
+| `mail_source.py` | Reads Gmail for job alerts and replies, over IMAP or the Gmail API |
 | `monitor.py` | Device and model stats for the Server page |
 | `worker.py` | The PC side: career-ops runs, LinkedIn and Adzuna relay |
 | `usage.py` | Counts Claude tokens on the PC for the Server page |
