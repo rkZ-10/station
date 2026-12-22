@@ -54,11 +54,12 @@ folders. Section names refer to its `# ---` comments.
    for both profiles, that archetype ids appear in the enum and the prompt, that the default prompt asks nothing
    about stacks or sponsorship offers, that the example prompt doesn't mention Dutch or German, and that each
    prompt is at most 2,400 characters before the candidate text.
-5. **Indian pay read by code.** `inr_pay` turns "25-40 Lacs PA", "₹ 30–45 LPA", "INR 40,00,000", "40L-60L" and
+5. **Indian pay read by code.** `inr_pay` turns "25-40 Lacs PA", "₹ 30–45 LPA", "Salary: INR 40,00,000", "40L-60L" and
    "up to 45 LPA" into yearly INR `{lo, hi}`. `stated_pay` calls it, so `job_pay`, the salary step and the quick
    score all see the result. The model's `pay_text` is used only if its numbers appear in the ad. *Test:*
    `# --- Indian pay` has a table of those strings, expected values and negatives ("40 L of water" in a UK job,
-   "bonus of 5 lakh"). The existing `stated_pay` asserts stay green.
+   "bonus of 5 lakh", and lone figures with no pay word: "We serve 50 lakh merchants", "Insurance cover of 5 lakhs",
+   "We processed INR 50,00,000 in transactions", a bare "INR 40,00,000"). The existing `stated_pay` asserts stay green.
 6. **Pay rules apply to any currency.** A rule with `floor_on: "highest"` scores as follows:
    - the top of the stated range is below the floor: disqualifies;
    - the range crosses the floor: 3.5;
@@ -338,7 +339,10 @@ profile has stacks, and `sponsors_visa` (a boolean) if a location rule has `spon
 - "up to X" gives `lo: None`.
 
 It rejects figures near `NOT_PAY` words, using the same sentence test as `stated_pay`, and figures that fail
-`plausible(v, "INR")`. `stated_pay` ends with `return best[1] if best else inr_pay(text, cur) or labelled_pay(text, cur)`.
+`plausible(v, "INR")`. A lone figure (not a range) counts only with a pay word in the figure, just after it or
+earlier in its sentence: LPA, L.P.A, per annum, p.a., CTC, salary, package, compensation or pay. Without that
+rule, counts such as "50 lakh merchants" or "INR 50,00,000 in transactions" were read as pay, and could fail a
+good job on the pay floor. `stated_pay` ends with `return best[1] if best else inr_pay(text, cur) or labelled_pay(text, cur)`.
 
 ### Build steps
 

@@ -1447,12 +1447,26 @@ def inr_figures(text, cur):
     return sorted(out, key=lambda x: x[0].start())
 
 
+SENTENCE_END = r"[;\n]|\.(?:\s|$)"  # not the dots inside "p.a." or "Rs."
+PAY_CUE = re.compile(r"\b(?:lpa|l\.p\.a|per annum|p\.?a|ctc|salary|package|compensation|pay)\b", re.I)
+
+
+def pay_cued(text, start, end):
+    """A pay word in the figure itself, just after it, or earlier in its sentence: "50 lakh merchants" is not pay."""
+    before = re.split(SENTENCE_END, text[max(0, start - 60):start])[-1]
+    after = re.split(SENTENCE_END, text[end:end + 15])[0]
+    return PAY_CUE.search(before + text[start:end] + after) is not None
+
+
 def inr_pay(text, cur):
     """Indian yearly pay read by code: {"lo", "hi", "cur": "INR", "per": "year", "text"}, or None. A range beats a single
-    figure; "up to X" has no low end; figures next to bonus/funding/etc. or outside a plausible salary are ignored."""
+    figure; "up to X" has no low end; figures next to bonus/funding/etc. or outside a plausible salary are ignored, and
+    a lone figure counts only with a pay word (LPA, per annum, CTC, salary, package, compensation, pay) by it."""
     best = None
     for m, lo, hi in inr_figures(text or "", cur):
         if not_pay_near(text, m.start(), m.end()) or not plausible(lo, "INR") or (hi and (not plausible(hi, "INR") or hi < lo)):
+            continue
+        if not hi and not pay_cued(text, m.start(), m.end()):
             continue
         up_to = not hi and re.search(r"(up to|upto|max(imum)?)\s*$", text[max(0, m.start() - 20):m.start()], re.I)
         cand = {"lo": None if up_to else int(lo), "hi": int(hi or lo) if (hi or up_to) else None, "cur": "INR",

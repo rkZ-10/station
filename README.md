@@ -448,8 +448,9 @@ profile decides which titles are kept, not what is searched for, and the built-i
 | `about` | Free text. |
 
 Pay is read by code, not the model. As well as £, € and $ figures, that covers Indian pay in lakhs (`25-40 Lacs PA`,
-`₹ 30–45 LPA`, and `40L-60L` for a job in India) and in rupees (`INR 40,00,000`), so an INR rule works like any
-other. An example for senior backend roles:
+`₹ 30–45 LPA`, and `40L-60L` for a job in India) and in rupees (`CTC: INR 40,00,000`), so an INR rule works like
+any other. A single figure counts only next to a pay word (LPA, per annum, CTC, salary, package, compensation,
+pay), so "50 lakh users" is not read as pay. An example for senior backend roles:
 
 ```json
 {
