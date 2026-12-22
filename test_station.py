@@ -322,6 +322,73 @@ assert j4["outcome"] == "ghosted" and station.app_status(j4) == "No response for
 station.act(c, "1", "unapply")
 assert c.execute("select applied_at, outcome from jobs where id='1'").fetchone()[:] == (None, None)
 assert not c.execute("select 1 from replies where job_id='1'").fetchone()
+# --- Gmail: IMAP and API mailboxes, sign-in, refresh
+import imaplib
+saved_env = {k: os.environ.get(k) for k in ("GMAIL_AUTH", "GMAIL_ACCOUNTS", "GMAIL_USER", "GMAIL_APP_PASSWORD", "GOOGLE_CLIENT_FILE")}
+for k in saved_env:
+    os.environ.pop(k, None)
+THREAD = 1789012345678901234  # one Gmail thread: X-GM-THRID over IMAP, the same number in hex over the API
+APPLIED = int(datetime(2026, 11, 2, 12).timestamp())  # noon, so the date is 2026/11/02 in any time zone
+def mail(mid, sender, subject, body, company=None):
+    return {"mid": mid, "company": company, "raw": (f"Message-ID: <{mid}>\r\nFrom: {sender}\r\nSubject: {subject}\r\n"
+            f"Date: Tue, 03 Nov 2026 09:00:00 +0000\r\n\r\n{body}\r\n").encode()}
+LI = "LinkedIn Job Alerts <jobalerts-noreply@linkedin.com>"
+MAIL = [mail("alert1@li", LI, "Data Analyst: new job", "https://www.linkedin.com/comm/jobs/view/5000000001/"),
+        mail("alert2@li", LI, "Data Analyst: new job", "https://www.linkedin.com/comm/jobs/view/5000000002/"),
+        mail("reply1@initech", "Initech Careers <careers@initech.example>", "Interview invitation: Initech",
+             "We would like to invite you to an interview.", "Initech")]
+def wanted(query):  # what Gmail would find: the alerts, or the mail naming an applied company
+    alerts = "jobalerts-noreply@linkedin.com OR" in query
+    return [i for i, m in enumerate(MAIL) if (m["company"] is None) == alerts and (alerts or m["company"] in query)]
+class FakeImap:
+    searches, bodies = [], []
+    def __init__(self, host): assert host == "imap.gmail.com"
+    def login(self, user, pw):
+        if pw == "wrong": raise imaplib.IMAP4.error("[AUTHENTICATIONFAILED] Invalid credentials")
+    def select(self, box, readonly=False): assert (box, readonly) == ("INBOX", True)  # read-only: nothing marked read
+    def search(self, charset, *args):
+        FakeImap.searches.append(args)
+        return "OK", [" ".join(str(i + 1) for i in wanted(args[1])).encode()]
+    def fetch(self, num, what):
+        m = MAIL[int(num) - 1]
+        if what == "(BODY.PEEK[])":
+            FakeImap.bodies.append(m["mid"])
+            return "OK", [(f"{int(num)} (BODY[] {{{len(m['raw'])}}}".encode(), m["raw"]), b")"]
+        head = f"Message-ID: <{m['mid']}>\r\n\r\n".encode()
+        thrid = f"X-GM-THRID {THREAD} " if "X-GM-THRID" in what else ""
+        return "OK", [(f"{int(num)} ({thrid}BODY[HEADER.FIELDS (MESSAGE-ID)] {{{len(head)}}}".encode(), head), b")"]
+    def logout(self): pass
+with um.patch.object(station, "DB", os.path.join(tmp, "gmail.db")):
+    gc = station.db()
+os.environ["GMAIL_ACCOUNTS"] = "a@example.com:app pw"
+with um.patch.object(imaplib, "IMAP4_SSL", FakeImap):
+    # IMAP alerts: today's X-GM-RAW string, jobs added, mails rows written
+    assert station.collect_alerts(gc) == "a@example.com: 2 new jobs"
+    assert FakeImap.searches[-1] == ("X-GM-RAW", '"from:(jobalerts-noreply@linkedin.com OR jobs-noreply@linkedin.com) newer_than:14d"')
+    assert {r[0] for r in gc.execute("select id from jobs")} == {"5000000001", "5000000002"}
+    assert {r[0] for r in gc.execute("select id from mails")} == {"<alert1@li>", "<alert2@li>"}
+    # IMAP alerts: a second run adds nothing and downloads no body
+    FakeImap.bodies.clear()
+    assert station.collect_alerts(gc) == "a@example.com: 0 new jobs" and FakeImap.bodies == []
+    # IMAP replies: today's escaping, the reply classified, its thread taken from X-GM-THRID
+    gc.execute("insert into jobs(id, title, company, applied_at) values('g1', 'Analyst', 'Initech', ?)", (APPLIED,))
+    assert station.collect_replies(gc) == "1 new replies"
+    assert FakeImap.searches[-1] == ("X-GM-RAW", '"\\"Initech\\" after:2026/11/02 -from:jobalerts-noreply@linkedin.com"')
+    assert tuple(gc.execute("select id, kind, thread, source from replies").fetchone()) == \
+        ("<reply1@initech>|g1", "interview", str(THREAD), "email")
+    FakeImap.bodies.clear()
+    assert station.collect_replies(gc) == "0 new replies" and FakeImap.bodies == []  # seen reply: no body downloaded
+    # two accounts, one refused: the other's jobs still arrive and the status line names the failing account
+    gc.execute("delete from mails"); gc.execute("delete from jobs where id like '5%'")
+    os.environ["GMAIL_ACCOUNTS"] = "bad@example.com:wrong,a@example.com:app pw"
+    got = station.collect_alerts(gc)
+    assert got == "bad@example.com: error: error: [AUTHENTICATIONFAILED] Invalid credentials; a@example.com: 2 new jobs", got
+    assert station.collect_replies(gc) == "bad@example.com: error: error: [AUTHENTICATIONFAILED] Invalid credentials; 0 new replies"
+for k, v in saved_env.items():  # later sections see the environment they had before
+    if v is None:
+        os.environ.pop(k, None)
+    else:
+        os.environ[k] = v
 fr.shutdown(); fr.server_close()
 # --- Gemma's morning brief (pushed at 08:00 by the digest)
 class FakeGemma(BaseHTTPRequestHandler):
