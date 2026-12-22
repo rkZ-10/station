@@ -4,7 +4,7 @@ PROFILE in .env names a JSON file (absolute, or relative to this folder). Its ke
 profile's keys one by one, so a profile only lists what it changes. See "Make the scoring yours" in the README.
 Doesn't import station, so station can import it.
 """
-import json, os, textwrap
+import json, os, re, textwrap
 
 HOME = os.path.dirname(os.path.abspath(__file__))
 DEFAULT_PATH = os.path.join(HOME, "profiles", "uk-data-analyst.json")
@@ -31,6 +31,8 @@ SHAPES = {"title_disqualifiers": ({"patterns": list, "reason": str}, {}),
           "ad_language": ({"words": list, "reason": str}, {}),
           "weights": ({"role": NUMBER, "pay": NUMBER, "location": NUMBER, "cv": NUMBER}, {})}
 WORK_MODES = ["remote", "hybrid", "onsite", "not stated"]
+# Sample values for trying the reason texts: what station fills in for {salary}, {salary_max}, {floor}, {country}.
+FORMAT_WORDS = {"salary": 1, "salary_max": 1, "floor": 1, "country": "X"}
 
 _cache = {}
 
@@ -100,6 +102,8 @@ def _check(p, prof):
                 _check_entry(p, f"{key}[{i}]", entry, *ENTRIES[key])
         if key == "pay":
             _check_pay(p, value)
+    _check_lists(p, prof)
+    _check_texts(p, prof)
 
 
 def _check_pay(p, pay):
@@ -109,6 +113,39 @@ def _check_pay(p, pay):
             _fail(p, f"pay.rules[{i}].floor_on", "must be \"lowest\" or \"highest\"")
         for j, band in enumerate(rule["bands"]):
             _check_entry(p, f"pay.rules[{i}].bands[{j}]", band, *ENTRIES["pay.rules.bands"])
+
+
+def _check_lists(p, prof):
+    """Lists that must hold text, and the patterns among them that must compile."""
+    lists = {"wanted_titles": prof.get("wanted_titles"), "always_pass": prof.get("always_pass"),
+             "title_disqualifiers.patterns": (prof.get("title_disqualifiers") or {}).get("patterns"),
+             "ad_language.words": (prof.get("ad_language") or {}).get("words"),
+             **{f"locations[{i}].cities": r.get("cities") for i, r in enumerate(prof.get("locations") or [])},
+             **{f"stacks[{i}].names": r.get("names") for i, r in enumerate(prof.get("stacks") or [])}}
+    for key, items in lists.items():
+        if any(not isinstance(x, str) for x in items or []):
+            _fail(p, key, "must be a list of text")
+    for key in ("wanted_titles", "title_disqualifiers.patterns"):
+        try:
+            re.compile("|".join(lists[key] or []))
+        except re.error as e:
+            _fail(p, key, f"has a regular expression Python can't read ({e})")
+
+
+def _check_texts(p, prof):
+    """Reason texts are filled in with str.format: each must work with the values station supplies."""
+    texts = {f"locations[{i}].says": r["says"] for i, r in enumerate(prof.get("locations") or [])}
+    for i, rule in enumerate((prof.get("pay") or {}).get("rules") or []):
+        texts[f"pay.rules[{i}].floor_reason"] = rule.get("floor_reason")
+        texts.update({f"pay.rules[{i}].bands[{j}].note": b.get("note") for j, b in enumerate(rule["bands"])})
+        if any(not isinstance(v, NUMBER) or isinstance(v, bool) for v in (rule.get("floor_by_country") or {}).values()):
+            _fail(p, f"pay.rules[{i}].floor_by_country", "must map each country to a number")
+    for key, text in texts.items():
+        try:
+            (text or "").format(**FORMAT_WORDS)
+        except (KeyError, ValueError, IndexError, AttributeError) as e:
+            _fail(p, key, f"can't be filled in ({type(e).__name__}: {e}); it may use {{salary}}, {{salary_max}}, "
+                          "{floor} and {country}")
 
 
 def _check_entry(p, key, entry, required, optional):

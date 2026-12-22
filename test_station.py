@@ -1254,7 +1254,9 @@ with open(p, "w", encoding="utf-8") as fh:
     json.dump({"max_years": 9}, fh)
 os.utime(p, (time.time() + 5, time.time() + 5))
 assert scoring_profile.active()["max_years"] == 9  # an edited file is read again
-rel = os.path.join(station.HOME, "profiles", "test-relative.local.json")  # PROFILE relative to the repo folder
+# A relative PROFILE is read from the repo folder, so this one file has to sit in the repo's profiles/ folder (its
+# .local.json name is git-ignored, and it is removed at once); every other test profile lives in the temp folder.
+rel = os.path.join(station.HOME, "profiles", "test-relative.local.json")
 try:
     with open(rel, "w", encoding="utf-8") as fh:
         json.dump({"max_years": 7}, fh)
@@ -1283,6 +1285,17 @@ assert '"stacks[0]"' in profile_error({"stacks": [{"names": ["Go"]}]})  # nor ne
 assert '"locations[0].citys"' in profile_error({"locations": [{"citys": ["x"], "score": 1, "says": "x"}]})
 assert '"pay.rules[0].floor_on"' in profile_error({"pay": {"rules": [{"currency": "GBP", "floor_on": "top", "bands": []}]}})
 assert '"pay.rules[0].bands[0].score"' in profile_error({"pay": {"rules": [{"currency": "GBP", "bands": [{"from": 0}]}]}})
+assert '"wanted_titles"' in profile_error({"wanted_titles": ["(unclosed"]})  # caught at startup, not mid-collect
+assert '"title_disqualifiers.patterns"' in profile_error({"title_disqualifiers": {"patterns": ["[a-"], "reason": "x"}})
+assert '"always_pass"' in profile_error({"always_pass": ["Contoso", 3]})
+assert '"stacks[0].names"' in profile_error({"stacks": [{"names": [None], "flag": "x"}]})
+assert '"locations[0].says"' in profile_error({"locations": [{"score": 1, "says": "in {place}"}]})
+assert '"pay.rules[0].floor_reason"' in profile_error({"pay": {"rules": [{"currency": "GBP", "floor_reason": "{salary:,",
+                                                                          "bands": []}]}})
+assert '"pay.rules[0].bands[0].note"' in profile_error({"pay": {"rules": [{"currency": "GBP", "bands": [
+    {"from": 0, "score": 1, "note": "{country:,}"}]}]}})
+assert '"pay.rules[0].floor_by_country"' in profile_error({"pay": {"rules": [{"currency": "EUR", "floor_by_country": {"Ireland": "high"},
+                                                                              "bands": []}]}})
 assert '"archetypes"' in profile_error({"archetypes": []})  # the model must have role types to choose from
 assert "PROFILE" in profile_error(path=os.path.join(tmp, "missing.json")) and "exist" in profile_error(path=os.path.join(tmp, "missing.json"))
 open(os.path.join(tmp, "broken.json"), "w").write("{not json")
@@ -1381,6 +1394,9 @@ s, v, why = station.score_job(ejob("Senior Backend Engineer"), {**EF, "work_mode
 assert v == "PASS" and why.startswith("on-site; backend"), (s, v, why)
 p = station.score_parts(ejob("Backend Engineer", "Edinburgh, Scotland, United Kingdom"), {**EF, "work_mode": "not stated"})
 assert p["loc"] == 4.0 and p["flags"] == ["work mode not stated"] and p["verdict"] == "PASS", p
+older = {k: v for k, v in EF.items() if k != "work_mode"}  # facts read before work_mode: fully_remote False
+p = station.score_parts(ejob("Backend Engineer", "Edinburgh, Scotland, United Kingdom"), older)
+assert (p["loc"], p["flags"]) == (4.0, ["work mode not stated"]), p
 s, v, why = station.score_job(ejob("Engineering Manager, Payments"), EF)
 assert v == "FAIL" and s <= 2.5 and why.startswith("manager title;"), (s, v, why)
 s, v, why = station.score_job(ejob("Senior Backend Engineer"), {**EF, "primary_stack": ["spring boot", "Kotlin"]})

@@ -421,7 +421,8 @@ and Germany. To judge jobs for someone else:
 
 1. Write the keys you want to change to `profiles/<name>.local.json`. Git ignores that name, and `profile.json`.
    Each key you set replaces the default's value as a whole, so a profile that sets `flags` lists every flag it
-   wants. A key set to `null` or `[]` turns that rule off.
+   wants. A key set to `null` or `[]` turns that rule off, except `archetypes` and `weights`, which can't be
+   empty.
 2. Set `PROFILE=profiles/<name>.local.json` in `.env`. The path is absolute, or relative to the station folder.
 3. Restart `serve`. A missing file, an unknown key or a wrongly typed key stops it at startup with the key and the
    fix. Edits to the file itself are picked up on the next job.

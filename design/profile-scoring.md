@@ -46,7 +46,7 @@ folders. Section names refer to its `# ---` comments.
 
    *Test:* `# --- scoring profiles: example backend profile` uses a fixture profile written to the temp folder and
    checks one case for each key. A missing key falls back to the default profile's value. A key set to `[]` or
-   `null` turns that rule off.
+   `null` turns that rule off, except `archetypes` and `weights`, which can't be empty.
 4. **Facts follow the profile.** `facts_schema(prof)` and `facts_prompt(prof)` are built from the profile. They
    always ask for archetype, years, work mode, travel, pay text, CV match and missing tools. They ask for a flag's
    field only if the profile has that flag, for `primary_stack` only if it has stacks, and for `sponsors_visa`
@@ -84,8 +84,8 @@ folders. Section names refer to its `# ---` comments.
    clears cached `pay='{}'` misses so the new parser reads them again, drops the live calibration table, and prints
    `reset N jobs`. *Test:* `# --- rescore` covers an applied job, a CV-ready job, a closed job, a queued job and a
    career-ops-scored job, checking the count and which columns changed.
-10. **Local profile, built during the build.** The developer creates `profiles/<name>.local.json` from the handoff
-    and from `../career-ops/modes/_brief.md` and `../career-ops/modes/_profile.md`. Those two files are the only
+10. **Local profile, built during the build.** The developer creates `profiles/<name>.local.json` from the owner's
+    requirements and from `../career-ops/modes/_brief.md` and `../career-ops/modes/_profile.md`. Those two files are the only
     ones outside the repo that the owner allowed the developer to read. The values are copied by hand and the files
     are not parsed at runtime. The local profile is git-ignored and never committed. *Check:* `git status --short`
     doesn't list it, and `PROFILE=profiles/<name>.local.json python -c "import station, scoring_profile;
@@ -352,7 +352,7 @@ good job on the pay floor. `stated_pay` ends with `return best[1] if best else i
    (criterion 7).
 3. `rescore`, the new test sections, the README and `.env.example`.
 4. The local profile. Read `../career-ops/modes/_brief.md` and `../career-ops/modes/_profile.md`. They are the only
-   files outside the repo the owner allowed, and only for this step. Combine them with the handoff to write
+   files outside the repo the owner allowed, and only for this step. Combine them with the owner's requirements to write
    `profiles/<name>.local.json`, which holds wanted titles, archetypes, title rules, years, location rules
    (including a 4.0 "work mode not stated" rule for the target cities), the INR pay rule, stacks, flags and the
    always-pass list. Check that it is ignored (criterion 10). Don't commit it, and don't copy its values into
@@ -413,6 +413,10 @@ good job on the pay floor. `stated_pay` ends with `return best[1] if best else i
   `SENIOR` verbatim. `ROLE_TITLE`'s `data (scien` would break with a trailing `\b`.
 - **Unknown keys are errors.** Rejected: ignoring them silently, because a misspelled key would quietly score with
   the default.
+- **Values are checked at load too.** List items must be text, `wanted_titles` and `title_disqualifiers.patterns`
+  must compile, `floor_by_country` maps countries to numbers, and every `says`, `floor_reason` and band `note` is
+  tried with sample `{salary}`, `{salary_max}`, `{floor}` and `{country}` values. A bad value then fails at startup
+  with the usual `ValueError` naming the key, not with `re.error` or `KeyError` in the middle of a collect.
 - **Older facts are adapted when read, not migrated.** `work_mode(f)` falls back to `fully_remote`, `salary_max`
   falls back to `salary_per_year`, and the default's flag fields keep today's names. Stored rows and the fixtures
   `F`/`FF` therefore score unchanged. Rejected: a data migration over `pre_facts`.
