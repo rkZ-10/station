@@ -246,8 +246,8 @@ IMAP argument; criterion 3 asserts that.
 - **Duck-typed backends, no base class.** The two classes share three methods. Python needs no ABC for that,
   and the rule allows an interface only with two real users, which this has. A `Protocol` adds nothing at
   runtime.
-- **`search` returns `MailRef` with `message_id` and `thread`, instead of the handoff's bare "search/fetch".**
-  This departure from the handoff has been accepted. Today the collectors skip seen mail on its Message-ID
+- **`search` returns `MailRef` with `message_id` and `thread`, rather than bare message ids.**
+  Today the collectors skip seen mail on its Message-ID
   before downloading the body. A bare `search -> ids` would force a full fetch of every match, or Gmail ids as
   keys. Gmail ids would break de-duplication against rows already stored when someone switches backend, and
   the same mail would be re-sorted by the model. Getting the header inside `search` keeps behaviour and keys
@@ -262,9 +262,9 @@ IMAP argument; criterion 3 asserts that.
   it hides network I/O inside a method that looks like a lookup.
 - **One `read_each_mailbox` helper.** This is the second copy of a rule that must not drift: per-account error
   isolation and the status text. It also gives one place to record `mail:<address>` status.
-- **Status surfaces.** The handoff asks for status in three places. The status line is the existing
+- **Status surfaces.** Mailbox status shows in three places. The status line is the existing
   collector return. The Server page reuses the *Job sources* table instead of a new card, with rows for every
-  user (confirmed). The morning brief uses the existing `problems` list.
+  user. The morning brief uses the existing `problems` list.
 - **Refresh on a 401, once.** A token revoked before it expires gives a 401. One refresh decides between
   "sign in again" and carrying on. More retries were rejected because they would only delay the message.
 - **`prompt=consent` and `access_type=offline` on every login.** Without them, Google returns no refresh token
@@ -336,7 +336,7 @@ Behaviours, each with its own assert and a comment naming it:
 14. Restore `os.environ` (`GMAIL_AUTH`, `GMAIL_ACCOUNTS`) after the section, so later sections are unaffected.
     Line 273 already pops `GMAIL_ACCOUNTS`.
 
-Delivery follows the handoff's slices:
+Delivery in three slices:
 
 - **S1** covers behaviours 1, 2, 10 and 11 (imap only), with all existing asserts green.
 - **S2** covers 3–9 and 12–13.
