@@ -166,17 +166,20 @@ def _open(url):
 
 def _client(path):
     """The installed block of the Desktop app client JSON downloaded from Google Cloud."""
+    no_client = RuntimeError(f"No OAuth client at {path}: download the Desktop app client JSON "
+                             "(README, Gmail without an app password) or set GOOGLE_CLIENT_FILE")
     try:
         with open(path, encoding="utf-8") as f:
             data = json.load(f)
     except (OSError, ValueError):
-        data = None
-    if isinstance(data, dict) and "installed" not in data and data:
+        raise no_client from None
+    if not isinstance(data, dict) or not data:
+        raise no_client
+    if "installed" not in data:  # e.g. a Web application client, which can't use a loopback redirect
         raise RuntimeError(f"{path} is not a Desktop app client: create one of type Desktop app")
-    block = data.get("installed") if isinstance(data, dict) else None
+    block = data["installed"]
     if not isinstance(block, dict) or not {"client_id", "auth_uri", "token_uri"} <= block.keys():
-        raise RuntimeError(f"No OAuth client at {path}: download the Desktop app client JSON "
-                           "(README, Gmail without an app password) or set GOOGLE_CLIENT_FILE")
+        raise no_client
     return block
 
 
@@ -273,7 +276,8 @@ def _token_record(address, got, refresh_token):
 def _save_token(path, token):
     """Atomic write, readable only by you where the OS honours file modes."""
     folder = os.path.dirname(path)
-    os.makedirs(folder, mode=0o700, exist_ok=True)
+    os.makedirs(folder, exist_ok=True)
+    os.chmod(folder, 0o700)  # also when the folder was made earlier, or copied from another machine
     fd, tmp = tempfile.mkstemp(dir=folder, suffix=".tmp")  # mkstemp creates the file with mode 0o600
     with os.fdopen(fd, "w", encoding="utf-8") as f:
         json.dump(token, f)

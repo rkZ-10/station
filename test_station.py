@@ -466,6 +466,7 @@ json.dump({"installed": {"client_id": "cid", "client_secret": "csecret", "auth_u
                          "token_uri": f"{gbase}/token", "redirect_uris": ["http://localhost"]}}, open(client_path, "w"))
 os.environ["GOOGLE_CLIENT_FILE"] = client_path
 tok_path = os.path.join(tokdir, "a@example.com.json")
+os.makedirs(tokdir, mode=0o755)  # already there, too open: saving a sign-in closes it to 0o700
 def browser(answer=lambda q: f"code=code-1&state={q['state']}"):
     """Stands in for webbrowser.open: Google's consent, then the redirect back to Station's loopback address."""
     def open_url(url):
@@ -544,8 +545,12 @@ with um.patch.object(station, "load_env", lambda: None), um.patch.object(sys, "a
 assert refused(lambda: mail_source._wait_for_code("s", lambda uri: None, timeout=1)).startswith("RuntimeError: No sign-in came back")
 missing, web = os.path.join(gdir, "nope.json"), os.path.join(gdir, "web.json")
 json.dump({"web": {"client_id": "cid"}}, open(web, "w"))
-assert refused(lambda: mail_source.login(missing, tokdir)) == f"RuntimeError: No OAuth client at {missing}: download the " \
+no_client = lambda p: f"RuntimeError: No OAuth client at {p}: download the " \
     "Desktop app client JSON (README, Gmail without an app password) or set GOOGLE_CLIENT_FILE"
+assert refused(lambda: mail_source.login(missing, tokdir)) == no_client(missing)
+for i, bad in enumerate(("not json", "[]", "{}", '{"installed": {"client_id": "cid"}}')):  # unreadable or incomplete
+    open(os.path.join(gdir, f"bad{i}.json"), "w").write(bad)
+    assert refused(lambda: mail_source.login(os.path.join(gdir, f"bad{i}.json"), tokdir)) == no_client(os.path.join(gdir, f"bad{i}.json"))
 assert refused(lambda: mail_source.login(web, tokdir)) == f"RuntimeError: {web} is not a Desktop app client: create one of type Desktop app"
 with um.patch.object(mail_source.webbrowser, "open", browser()), contextlib.redirect_stdout(io.StringIO()):
     assert mail_source.login(client_path, tokdir) == "a@example.com"
