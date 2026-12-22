@@ -514,7 +514,20 @@ with um.patch.object(mail_source.webbrowser, "open", browser()), um.patch.object
     assert "sent no refresh token" in refused(lambda: mail_source.login(client_path, tokdir))
 with um.patch.object(mail_source.webbrowser, "open", browser()), um.patch.object(FakeGoogle, "forbid", True), contextlib.redirect_stdout(io.StringIO()):
     assert "Gmail API 403: Gmail API has not been used in project 1" in refused(lambda: mail_source.login(client_path, tokdir))
+with um.patch.object(mail_source.webbrowser, "open", browser()), um.patch.object(FakeGoogle, "refuse", 400), \
+        contextlib.redirect_stdout(io.StringIO()):  # Google's own reason, and the fix
+    assert refused(lambda: mail_source.login(client_path, tokdir)) == "RuntimeError: Google refused the sign-in code " \
+        f"(invalid_grant: Token has been expired or revoked.): check {client_path} is the Desktop app client, " \
+        "then run python station.py gmail-login again"
+assert mail_source._token_error(urllib.error.HTTPError("u", 502, "Bad Gateway", {}, io.BytesIO(b"<html>"))) == "HTTP 502"
 assert not os.path.exists(tok_path)
+with um.patch.object(station, "load_env", lambda: None), um.patch.object(sys, "argv", ["station.py", "gmail-login"]), \
+        um.patch.dict(os.environ, {"GOOGLE_CLIENT_FILE": os.path.join(gdir, "nope.json")}):
+    try:  # the command line ends with the message alone, no traceback
+        station.main()
+        assert False, "gmail-login without a client file must fail"
+    except SystemExit as e:
+        assert str(e.code).startswith("No OAuth client at ") and "Traceback" not in str(e.code)
 assert refused(lambda: mail_source._wait_for_code("s", lambda uri: None, timeout=1)).startswith("RuntimeError: No sign-in came back")
 missing, web = os.path.join(gdir, "nope.json"), os.path.join(gdir, "web.json")
 json.dump({"web": {"client_id": "cid"}}, open(web, "w"))

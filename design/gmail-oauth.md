@@ -178,7 +178,9 @@ def collect_replies(c, budget=900) -> str        # unchanged result format; body
 
 - `gmail_accounts()` stays as it is and feeds the IMAP branch of `mailboxes()`.
 - `main()` gains one `elif cmd == "gmail-login":` branch, which prints
-  `signed in as {mail_source.login(google_client_file(), GMAIL_TOKENS)}`.
+  `signed in as {mail_source.login(google_client_file(), GMAIL_TOKENS)}`. A `RuntimeError` from the login ends the
+  command with `sys.exit(message)`: each message names the fix, so no traceback. A refused code exchange becomes
+  such a message too, carrying Google's `error` and `error_description`.
 - The module docstring's usage line gains `gmail-login`.
 - `/api/stats` changes from `"sources": sources_status(c)` to `"sources": sources_status(c) + mail_status(c)`.
   The rows use the same keys (`name`, `at`, `ok_at`, `err`), so the Server page's JavaScript doesn't change.

@@ -3577,7 +3577,10 @@ def main():
         with db() as c:
             send_digest(c)
     elif cmd == "gmail-login":
-        print(f"signed in as {mail_source.login(google_client_file(), GMAIL_TOKENS)}")
+        try:
+            print(f"signed in as {mail_source.login(google_client_file(), GMAIL_TOKENS)}")
+        except RuntimeError as e:  # each login error already says what to do; a traceback would bury it
+            sys.exit(str(e))
     else:
         with db() as c:
             if not any(hooks("cli", cmd, c)):

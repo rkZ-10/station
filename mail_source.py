@@ -134,8 +134,12 @@ def login(client_path, token_dir):
     verifier, challenge = _pkce()
     state = secrets.token_urlsafe(16)
     redirect_uri, code = _wait_for_code(state, lambda uri: _open(_consent_url(client, uri, state, challenge)))
-    got = _post_token(client, {"grant_type": "authorization_code", "code": code, "code_verifier": verifier,
-                               "redirect_uri": redirect_uri})
+    try:
+        got = _post_token(client, {"grant_type": "authorization_code", "code": code, "code_verifier": verifier,
+                                   "redirect_uri": redirect_uri})
+    except urllib.error.HTTPError as e:
+        raise RuntimeError(f"Google refused the sign-in code ({_token_error(e)}): check {client_path} is the Desktop "
+                           "app client, then run python station.py gmail-login again") from None
     if not got.get("refresh_token"):
         raise RuntimeError("Google sent no refresh token: remove Station at https://myaccount.google.com/permissions, "
                            "then run python station.py gmail-login again")
@@ -223,6 +227,15 @@ def _post_token(client, fields):
                                  {"Content-Type": "application/x-www-form-urlencoded"})
     with urllib.request.urlopen(req, timeout=60) as r:
         return json.load(r)
+
+
+def _token_error(e):
+    """Google's error and error_description from a refused token request, or the HTTP status if it sent none."""
+    try:
+        body = json.loads(e.read() or b"{}")
+    except ValueError:
+        body = {}
+    return ": ".join(filter(None, [body.get("error"), body.get("error_description")])) or f"HTTP {e.code}"
 
 
 def _api_get(access_token, path, params):
