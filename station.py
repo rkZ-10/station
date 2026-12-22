@@ -206,14 +206,18 @@ def read_each_mailbox(c, read):
 
 
 def mail_status(c):
-    """For the Server page's Job sources table: each mailbox's last read and any error."""
+    """For the Server page's Job sources table: each mailbox's last read and any error. Only accounts read now
+    are shown, so a deleted sign-in, a removed account or a switch of GMAIL_AUTH leaves no stale row."""
+    try:
+        listed = {address for address, _ in mailboxes()}
+    except ValueError:  # a bad GMAIL_AUTH: the collectors' status line already says how to fix it
+        listed = set()
+    rows = c.execute("select key, value from meta where key like 'mail:%' order by key").fetchall()
     return [{"name": r["key"][len("mail:"):], "type": "gmail", **json.loads(r["value"])}
-            for r in c.execute("select key, value from meta where key like 'mail:%' order by key")]
+            for r in rows if r["key"][len("mail:"):] in listed]
 
 
 def collect_alerts(c):
-    if not mailboxes():
-        return no_mailbox_hint()
     days = int(env("GMAIL_DAYS", "14"))
 
     def read(box):
@@ -228,7 +232,8 @@ def collect_alerts(c):
             c.execute("insert into mails values(?)", (ref.message_id,))
         return f"{box.address}: {new} new jobs"
 
-    return "; ".join(read_each_mailbox(c, read))
+    parts = read_each_mailbox(c, read)  # every account adds a part, so none means no accounts
+    return "; ".join(parts) if parts else no_mailbox_hint()
 
 
 # ---------- LinkedIn's public job page ----------

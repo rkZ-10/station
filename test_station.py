@@ -393,6 +393,7 @@ with um.patch.object(mail_source.imaplib, "IMAP4_SSL", FakeImap):
     rows = {r["name"]: r for r in station.mail_status(gc)}  # each mailbox's last read, for the Server page
     assert rows["bad@example.com"]["err"] == "error: [AUTHENTICATIONFAILED] Invalid credentials" and not rows["bad@example.com"].get("ok_at")
     assert rows["a@example.com"]["err"] is None and rows["a@example.com"]["ok_at"] >= rows["a@example.com"]["at"] - 1
+    assert not [p for p in station.brief_facts(gc)["problems"] if "example.com" in p]  # IMAP errors never reach the brief
 # GMAIL_AUTH and GOOGLE_CLIENT_FILE: empty means the default; a bad value says how to fix it
 os.environ.pop("GMAIL_ACCOUNTS")
 os.environ["GMAIL_AUTH"] = ""
@@ -553,6 +554,8 @@ assert now_saved["refresh_token"] == "refresh-1"
 FakeGoogle.access, FakeGoogle.calls[:] = "revoked-elsewhere", []
 assert station.collect_alerts(gc) == "a@example.com: 0 new jobs" and len(refreshes()) == 1
 assert json.load(open(tok_path))["access_token"] == FakeGoogle.access
+last_ok = {r["name"]: r for r in station.mail_status(gc)}["a@example.com"]["ok_at"]
+assert last_ok
 # other API errors carry Google's message so the fix is visible
 with um.patch.object(FakeGoogle, "forbid", True):
     assert station.collect_alerts(gc) == "a@example.com: error: RuntimeError: Gmail API 403: Gmail API has not been used in project 1 before"
@@ -567,7 +570,7 @@ with um.patch.object(FakeGoogle, "refuse", 401):
 FakeGoogle.refuse = 400
 assert station.collect_alerts(gc) == SIGN and station.collect_replies(gc) == SIGN + "; 0 new replies"
 row = {r["name"]: r for r in station.mail_status(gc)}["a@example.com"]
-assert row["err"] == "SignInNeeded: sign in again: python station.py gmail-login"
+assert row["err"] == "SignInNeeded: sign in again: python station.py gmail-login" and row["ok_at"] == last_ok  # last success kept
 assert "Gmail a@example.com: sign in again: python station.py gmail-login" in station.brief_facts(gc)["problems"]
 with um.patch.object(station, "DB", os.path.join(tmp, "gmail.db")):
     gsrv = ThreadingHTTPServer(("127.0.0.1", 0), station.Handler)
@@ -577,8 +580,12 @@ with um.patch.object(station, "DB", os.path.join(tmp, "gmail.db")):
 assert [s["err"] for s in json.loads(stats)["sources"] if s["name"] == "a@example.com"] == [row["err"]]
 assert "Traceback" not in stats + SIGN + json.dumps(station.brief_facts(gc))
 FakeGoogle.refuse = 0
-# IMAP mailboxes' errors never reach the brief
-assert not [p for p in station.brief_facts(gc)["problems"] if "bad@example.com" in p]
+# a deleted sign-in leaves no stale row on the Server page and no "sign in again" in the brief
+os.rename(tok_path, tok_path + ".bak")
+assert station.mail_status(gc) == [] and not [p for p in station.brief_facts(gc)["problems"] if "a@example.com" in p]
+os.rename(tok_path + ".bak", tok_path)
+with um.patch.dict(os.environ, {"GMAIL_AUTH": "pop3"}):
+    assert station.mail_status(gc) == []  # a bad GMAIL_AUTH hides the rows instead of breaking the Server page
 # Station only ever reads: GETs on profile, messages and messages/<id>
 FakeGoogle.calls.clear()
 station.collect_alerts(gc); station.collect_replies(gc)

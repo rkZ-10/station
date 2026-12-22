@@ -170,7 +170,8 @@ def read_each_mailbox(c, read: Callable[[ImapMailbox | GmailMailbox], str]) -> l
     # Opens each account, calls read(box), and isolates errors per account. Records
     # meta("mail:<address>", {"at", "ok_at", "err"}) and returns the status parts
     # (read's non-empty return, or "<address>: error: <Type>: <message>").
-def mail_status(c) -> list[dict]                 # rows for the Server page from meta "mail:%", in sources_status' shape
+def mail_status(c) -> list[dict]                 # rows for the Server page from meta "mail:%", in sources_status' shape,
+    # only for addresses mailboxes() lists now (none on a bad GMAIL_AUTH), so a deleted token leaves no stale row
 def collect_alerts(c) -> str                     # unchanged result format; body uses read_each_mailbox
 def collect_replies(c, budget=900) -> str        # unchanged result format; body uses read_each_mailbox
 ```
