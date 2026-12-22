@@ -143,7 +143,9 @@ Private helpers in `mail_source.py`. Their names are fixed; their bodies are up 
 - `_wait_for_code(state: str, open_consent: Callable[[str], None], timeout: int = 300) -> tuple[str, str]`: binds
   `http.server` to `127.0.0.1:0`, calls `open_consent(redirect_uri)` once it listens (the consent URL needs the
   port, so the browser can only be opened after binding and before waiting), returns `(redirect_uri, code)`,
-  rejects a wrong `state`, and turns a consent-screen `error=` into a readable error.
+  rejects a wrong `state` or a reply with no `code`, and turns a consent-screen `error=` into a readable error.
+  The browser tab says "signed in" only for a matching state with a code. Each connection gets
+  `REDIRECT_READ_SECONDS` (10) to send its request, so a silent connection can't stall the sign-in.
 - `_post_token(client: dict, fields: dict) -> dict`: a form POST to the client's `token_uri`.
 - `_save_token(path: str, token: dict) -> None`: writes to a temp file and then calls `os.replace`, using
   `0o600` for the file and `0o700` for the folder.

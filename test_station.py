@@ -410,9 +410,10 @@ assert station.google_client_file() == os.path.join(station.HOME, "google_client
 os.environ["GOOGLE_CLIENT_FILE"] = os.path.join("keys", "c.json")  # relative: next to station.py
 assert station.google_client_file() == os.path.join(station.HOME, "keys", "c.json")
 # a fake Google: the Gmail API under /gmail/v1/users/me and the token endpoint under /token
-import base64, contextlib, hashlib, io, sys
+import base64, contextlib, hashlib, io, socket, sys
+saved_read_seconds, mail_source.REDIRECT_READ_SECONDS = mail_source.REDIRECT_READ_SECONDS, 0.5  # drop the fake browsers' silent connections quickly
 class FakeGoogle(BaseHTTPRequestHandler):
-    calls, access, refuse, forbid, no_refresh, consent, refreshed = [], "none", 0, False, False, {}, 0
+    calls, access, refuse, forbid, no_refresh, consent, refreshed, pages = [], "none", 0, False, False, {}, 0, []
     def reply(self, code, data):
         self.send_response(code); self.send_header("Content-Type", "application/json"); self.end_headers()
         self.wfile.write(json.dumps(data).encode())
@@ -471,11 +472,17 @@ def browser(answer=lambda q: f"code=code-1&state={q['state']}"):
         FakeGoogle.consent = dict(urllib.parse.parse_qsl(urllib.parse.urlsplit(url).query))
         back = FakeGoogle.consent["redirect_uri"]
         def visit():
+            silent = socket.create_connection(("127.0.0.1", urllib.parse.urlsplit(back).port))  # connects, sends nothing
             urllib.request.urlopen(back + "favicon.ico", timeout=10).read()  # browsers ask for this too
-            urllib.request.urlopen(f"{back}?{answer(FakeGoogle.consent)}", timeout=10).read()
-        threading.Thread(target=visit, daemon=True).start()
+            FakeGoogle.pages.append(urllib.request.urlopen(f"{back}?{answer(FakeGoogle.consent)}", timeout=10).read().decode())
+            silent.close()
+        FakeGoogle.visit = threading.Thread(target=visit, daemon=True)
+        FakeGoogle.visit.start()
         return True
     return open_url
+def last_page():  # what the browser tab showed after the redirect
+    FakeGoogle.visit.join(10)
+    return FakeGoogle.pages[-1]
 def refused(run):
     try:
         run()
@@ -491,6 +498,7 @@ with um.patch.object(mail_source.webbrowser, "open", browser()), um.patch.object
         um.patch.object(sys, "argv", ["station.py", "gmail-login"]), contextlib.redirect_stdout(out):
     station.main()
 assert out.getvalue().splitlines()[-1] == "signed in as a@example.com", out.getvalue()
+assert last_page() == "Station: signed in. You can close this tab."
 assert "https://accounts.example/auth?" in out.getvalue()  # the link is printed too, for phones where no browser opens
 assert FakeGoogle.consent["scope"] == "https://www.googleapis.com/auth/gmail.readonly"
 assert {k: FakeGoogle.consent[k] for k in ("response_type", "code_challenge_method", "access_type", "prompt", "client_id")} == \
@@ -507,9 +515,14 @@ first_state = FakeGoogle.consent["state"]
 os.remove(tok_path)
 with um.patch.object(mail_source.webbrowser, "open", browser(lambda q: "code=code-1&state=forged")), contextlib.redirect_stdout(io.StringIO()):
     assert "did not match this login" in refused(lambda: mail_source.login(client_path, tokdir))
+assert "did not work" in last_page() and "close this tab" not in FakeGoogle.pages[-1]
 assert FakeGoogle.consent["state"] != first_state  # a new random state for each login
 with um.patch.object(mail_source.webbrowser, "open", browser(lambda q: f"error=access_denied&state={q['state']}")), contextlib.redirect_stdout(io.StringIO()):
     assert "Google refused the sign-in (access_denied)" in refused(lambda: mail_source.login(client_path, tokdir))
+assert "did not work" in last_page()
+with um.patch.object(mail_source.webbrowser, "open", browser(lambda q: f"state={q['state']}")), contextlib.redirect_stdout(io.StringIO()):
+    assert refused(lambda: mail_source.login(client_path, tokdir)) == \
+        "RuntimeError: Google's reply had no sign-in code: run python station.py gmail-login again"
 with um.patch.object(mail_source.webbrowser, "open", browser()), um.patch.object(FakeGoogle, "no_refresh", True), contextlib.redirect_stdout(io.StringIO()):
     assert "sent no refresh token" in refused(lambda: mail_source.login(client_path, tokdir))
 with um.patch.object(mail_source.webbrowser, "open", browser()), um.patch.object(FakeGoogle, "forbid", True), contextlib.redirect_stdout(io.StringIO()):
@@ -608,7 +621,7 @@ api = {(m, re.sub(r"/m\d+$", "/<id>", p)) for m, p, q in FakeGoogle.calls if p.s
 assert api == {("GET", "/gmail/v1/users/me/profile"), ("GET", "/gmail/v1/users/me/messages"),
                ("GET", "/gmail/v1/users/me/messages/<id>")}, api
 fgo.shutdown(); fgo.server_close()
-mail_source.GMAIL_API, station.GMAIL_TOKENS = saved_api, saved_tokens
+mail_source.GMAIL_API, station.GMAIL_TOKENS, mail_source.REDIRECT_READ_SECONDS = saved_api, saved_tokens, saved_read_seconds
 for k, v in saved_env.items():  # later sections see the environment they had before
     if v is None:
         os.environ.pop(k, None)

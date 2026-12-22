@@ -11,6 +11,7 @@ from typing import NamedTuple
 SCOPE = "https://www.googleapis.com/auth/gmail.readonly"
 GMAIL_API = "https://gmail.googleapis.com/gmail/v1/users/me"  # tests point this at a fake server
 SIGN_IN_AGAIN = "sign in again: python station.py gmail-login"
+REDIRECT_READ_SECONDS = 10  # a browser that connects to the loopback server but sends nothing must not stall sign-in
 
 
 class MailRef(NamedTuple):
@@ -191,13 +192,17 @@ def _wait_for_code(state, open_consent, timeout=300):
     reply = {}
 
     class Redirect(BaseHTTPRequestHandler):
+        timeout = REDIRECT_READ_SECONDS
+
         def do_GET(self):
             # a request with no query, such as the browser's favicon, leaves reply empty and the wait goes on
             reply.update(urllib.parse.parse_qsl(urllib.parse.urlsplit(self.path).query))
+            signed_in = reply.get("state") == state and "code" in reply
             self.send_response(200)
             self.send_header("Content-Type", "text/plain; charset=utf-8")
             self.end_headers()
-            self.wfile.write(b"Station: you can close this tab and go back to the terminal.")
+            self.wfile.write(b"Station: signed in. You can close this tab." if signed_in else
+                             b"Station: the sign-in did not work. The terminal says why and what to do.")
 
         def log_message(self, *args):
             pass
@@ -216,6 +221,8 @@ def _wait_for_code(state, open_consent, timeout=300):
     if "error" in reply:
         raise RuntimeError(f"Google refused the sign-in ({reply['error']}): check the account is a test user of the "
                            "Google Cloud app, then run python station.py gmail-login again")
+    if "code" not in reply:
+        raise RuntimeError("Google's reply had no sign-in code: run python station.py gmail-login again")
     return redirect_uri, reply["code"]
 
 
