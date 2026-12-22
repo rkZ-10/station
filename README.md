@@ -102,7 +102,7 @@ Both need the same accounts:
 
 | Service | What for | Cost |
 |---|---|---|
-| Gmail with an [app password](https://myaccount.google.com/apppasswords), or a [read-only sign-in](#gmail-without-an-app-password) | Job alerts and application replies | Free (needs 2-Step Verification) |
+| Gmail with an [app password](https://myaccount.google.com/apppasswords), or a [read-only sign-in](#gmail-without-an-app-password) | Job alerts and application replies | Free (app passwords need 2-Step Verification) |
 | [Claude Code](https://docs.anthropic.com/en/docs/claude-code) | career-ops scoring and CV writing | A Claude subscription or API key |
 | [Adzuna API](https://developer.adzuna.com) | Salary market data (optional) | Free developer keys |
 | [ntfy](https://ntfy.sh) | Push notifications (optional) | Free |
