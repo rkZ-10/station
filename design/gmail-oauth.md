@@ -140,9 +140,10 @@ Private helpers in `mail_source.py`. Their names are fixed; their bodies are up 
   "<path> is not a Desktop app client: create one of type Desktop app".
 - `_pkce() -> tuple[str, str]`: returns `(verifier, challenge)`, using `secrets.token_urlsafe(64)` and an
   unpadded base64url SHA-256 (S256).
-- `_wait_for_code(state: str, timeout: int = 300) -> tuple[str, str]`: binds `http.server` to `127.0.0.1:0`,
-  returns `(redirect_uri, code)`, rejects a wrong `state`, and turns a consent-screen `error=` into a readable
-  error.
+- `_wait_for_code(state: str, open_consent: Callable[[str], None], timeout: int = 300) -> tuple[str, str]`: binds
+  `http.server` to `127.0.0.1:0`, calls `open_consent(redirect_uri)` once it listens (the consent URL needs the
+  port, so the browser can only be opened after binding and before waiting), returns `(redirect_uri, code)`,
+  rejects a wrong `state`, and turns a consent-screen `error=` into a readable error.
 - `_post_token(client: dict, fields: dict) -> dict`: a form POST to the client's `token_uri`.
 - `_save_token(path: str, token: dict) -> None`: writes to a temp file and then calls `os.replace`, using
   `0o600` for the file and `0o700` for the folder.
@@ -160,6 +161,7 @@ The token file is `gmail_tokens/<address>.json` and holds `{"address", "refresh_
 GMAIL_TOKENS = os.path.join(HOME, "gmail_tokens")
 
 def google_client_file() -> str                  # GOOGLE_CLIENT_FILE, relative paths resolved against HOME
+def gmail_auth() -> str                          # "imap" | "oauth"; the one place that validates GMAIL_AUTH
 def mailboxes() -> list[tuple[str, Callable[[], ImapMailbox | GmailMailbox]]]
     # (address, connect) per account; connect() is the only part that touches the network,
     # so it runs inside each account's try. Raises ValueError on a bad GMAIL_AUTH.

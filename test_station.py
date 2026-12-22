@@ -393,6 +393,202 @@ with um.patch.object(mail_source.imaplib, "IMAP4_SSL", FakeImap):
     rows = {r["name"]: r for r in station.mail_status(gc)}  # each mailbox's last read, for the Server page
     assert rows["bad@example.com"]["err"] == "error: [AUTHENTICATIONFAILED] Invalid credentials" and not rows["bad@example.com"].get("ok_at")
     assert rows["a@example.com"]["err"] is None and rows["a@example.com"]["ok_at"] >= rows["a@example.com"]["at"] - 1
+# GMAIL_AUTH and GOOGLE_CLIENT_FILE: empty means the default; a bad value says how to fix it
+os.environ.pop("GMAIL_ACCOUNTS")
+os.environ["GMAIL_AUTH"] = ""
+assert station.collect_alerts(gc) == "skipped: set GMAIL_ACCOUNTS"
+os.environ["GMAIL_AUTH"] = "pop3"
+try:
+    station.collect_alerts(gc)
+    assert False, "a bad GMAIL_AUTH must not be read as imap"
+except ValueError as e:
+    assert str(e) == "GMAIL_AUTH must be imap or oauth, not 'pop3'; fix it in .env"
+assert station.google_client_file() == os.path.join(station.HOME, "google_client.json")
+os.environ["GOOGLE_CLIENT_FILE"] = ""
+assert station.google_client_file() == os.path.join(station.HOME, "google_client.json")
+os.environ["GOOGLE_CLIENT_FILE"] = os.path.join("keys", "c.json")  # relative: next to station.py
+assert station.google_client_file() == os.path.join(station.HOME, "keys", "c.json")
+# a fake Google: the Gmail API under /gmail/v1/users/me and the token endpoint under /token
+import base64, contextlib, hashlib, io, sys
+class FakeGoogle(BaseHTTPRequestHandler):
+    calls, access, refuse, forbid, no_refresh, consent, refreshed = [], "none", 0, False, False, {}, 0
+    def reply(self, code, data):
+        self.send_response(code); self.send_header("Content-Type", "application/json"); self.end_headers()
+        self.wfile.write(json.dumps(data).encode())
+    def do_GET(self):
+        u = urllib.parse.urlsplit(self.path); q = dict(urllib.parse.parse_qsl(u.query))
+        FakeGoogle.calls.append(("GET", u.path, q))
+        if self.headers.get("Authorization") != f"Bearer {FakeGoogle.access}":
+            return self.reply(401, {"error": {"code": 401, "message": "Invalid Credentials"}})
+        if FakeGoogle.forbid:
+            return self.reply(403, {"error": {"code": 403, "message": "Gmail API has not been used in project 1 before"}})
+        path = u.path[len("/gmail/v1/users/me/"):]
+        if path == "profile":
+            return self.reply(200, {"emailAddress": "a@example.com"})
+        if path == "messages":  # the first match on page one, the rest behind a nextPageToken
+            ids = [f"m{i}" for i in wanted(q["q"])]
+            page = ids[1:] if q.get("pageToken") == "p2" else ids[:1]
+            more = {"nextPageToken": "p2"} if len(ids) > 1 and "pageToken" not in q else {}
+            return self.reply(200, {**({"messages": [{"id": i} for i in page]} if page else {}), **more})
+        m = MAIL[int(path.split("/")[1][1:])]
+        if q.get("format") == "raw":
+            return self.reply(200, {"raw": base64.urlsafe_b64encode(m["raw"]).decode().rstrip("=")})
+        head = [{"name": "Message-Id", "value": f"<{m['mid']}>"}] if m["mid"] else []
+        return self.reply(200, {"threadId": format(THREAD, "x"), "payload": {"headers": head}})
+    def do_POST(self):
+        form = dict(urllib.parse.parse_qsl(self.rfile.read(int(self.headers["Content-Length"])).decode()))
+        FakeGoogle.calls.append(("POST", self.path, form))
+        assert self.path == "/token" and (form["client_id"], form["client_secret"]) == ("cid", "csecret")
+        if FakeGoogle.refuse:
+            return self.reply(FakeGoogle.refuse, {"error": "invalid_grant", "error_description": "Token has been expired or revoked."})
+        if form["grant_type"] == "authorization_code":  # PKCE: the verifier must hash to the challenge sent to consent
+            s256 = base64.urlsafe_b64encode(hashlib.sha256(form["code_verifier"].encode()).digest()).rstrip(b"=").decode()
+            if (form["code"], s256, form["redirect_uri"]) != ("code-1", FakeGoogle.consent["code_challenge"], FakeGoogle.consent["redirect_uri"]):
+                return self.reply(400, {"error": "invalid_grant"})
+            FakeGoogle.access = "access-1"
+            return self.reply(200, {"access_token": "access-1", "expires_in": 3599, **({} if FakeGoogle.no_refresh else {"refresh_token": "refresh-1"})})
+        assert (form["grant_type"], form["refresh_token"]) == ("refresh_token", "refresh-1")
+        FakeGoogle.refreshed += 1
+        FakeGoogle.access = f"refreshed-{FakeGoogle.refreshed}"  # each refresh makes the previous access token stale
+        return self.reply(200, {"access_token": FakeGoogle.access, "expires_in": 3599})
+    def log_message(self, *a): pass
+fgo = ThreadingHTTPServer(("127.0.0.1", 0), FakeGoogle)
+threading.Thread(target=fgo.serve_forever, daemon=True).start()
+gbase = f"http://127.0.0.1:{fgo.server_port}"
+saved_api, saved_tokens = mail_source.GMAIL_API, station.GMAIL_TOKENS
+mail_source.GMAIL_API = f"{gbase}/gmail/v1/users/me"
+gdir = tempfile.mkdtemp()
+station.GMAIL_TOKENS = tokdir = os.path.join(gdir, "gmail_tokens")
+client_path = os.path.join(gdir, "client.json")
+json.dump({"installed": {"client_id": "cid", "client_secret": "csecret", "auth_uri": "https://accounts.example/auth",
+                         "token_uri": f"{gbase}/token", "redirect_uris": ["http://localhost"]}}, open(client_path, "w"))
+os.environ["GOOGLE_CLIENT_FILE"] = client_path
+tok_path = os.path.join(tokdir, "a@example.com.json")
+def browser(answer=lambda q: f"code=code-1&state={q['state']}"):
+    """Stands in for webbrowser.open: Google's consent, then the redirect back to Station's loopback address."""
+    def open_url(url):
+        FakeGoogle.consent = dict(urllib.parse.parse_qsl(urllib.parse.urlsplit(url).query))
+        back = FakeGoogle.consent["redirect_uri"]
+        def visit():
+            urllib.request.urlopen(back + "favicon.ico", timeout=10).read()  # browsers ask for this too
+            urllib.request.urlopen(f"{back}?{answer(FakeGoogle.consent)}", timeout=10).read()
+        threading.Thread(target=visit, daemon=True).start()
+        return True
+    return open_url
+def refused(run):
+    try:
+        run()
+    except Exception as e:
+        return f"{type(e).__name__}: {e}"
+    assert False, "expected an error"
+# oauth with no saved sign-in: the collector says how to sign in
+os.environ["GMAIL_AUTH"] = "oauth"
+assert station.collect_alerts(gc) == "skipped: run python station.py gmail-login"
+# login: consent URL read-only with PKCE, verified by the token endpoint; token saved; address printed
+out = io.StringIO()
+with um.patch.object(mail_source.webbrowser, "open", browser()), um.patch.object(station, "load_env", lambda: None), \
+        um.patch.object(sys, "argv", ["station.py", "gmail-login"]), contextlib.redirect_stdout(out):
+    station.main()
+assert out.getvalue().splitlines()[-1] == "signed in as a@example.com", out.getvalue()
+assert "https://accounts.example/auth?" in out.getvalue()  # the link is printed too, for phones where no browser opens
+assert FakeGoogle.consent["scope"] == "https://www.googleapis.com/auth/gmail.readonly"
+assert {k: FakeGoogle.consent[k] for k in ("response_type", "code_challenge_method", "access_type", "prompt", "client_id")} == \
+    {"response_type": "code", "code_challenge_method": "S256", "access_type": "offline", "prompt": "consent", "client_id": "cid"}
+assert re.fullmatch(r"http://127\.0\.0\.1:\d+/", FakeGoogle.consent["redirect_uri"]) and len(FakeGoogle.consent["state"]) >= 20
+saved = json.load(open(tok_path))
+assert set(saved) == {"address", "refresh_token", "access_token", "expires_at"} and saved["refresh_token"] == "refresh-1"
+assert "cid" not in json.dumps(saved) and "csecret" not in json.dumps(saved)  # the client stays in its own file
+assert os.listdir(tokdir) == ["a@example.com.json"]  # written atomically: no temp file left behind
+if os.name == "posix":  # Windows only honours the read-only bit
+    assert os.stat(tok_path).st_mode & 0o777 == 0o600 and os.stat(tokdir).st_mode & 0o777 == 0o700
+first_state = FakeGoogle.consent["state"]
+# login fails, and saves nothing, on a wrong state, a refused consent, no refresh token, or a Gmail API error
+os.remove(tok_path)
+with um.patch.object(mail_source.webbrowser, "open", browser(lambda q: "code=code-1&state=forged")), contextlib.redirect_stdout(io.StringIO()):
+    assert "did not match this login" in refused(lambda: mail_source.login(client_path, tokdir))
+assert FakeGoogle.consent["state"] != first_state  # a new random state for each login
+with um.patch.object(mail_source.webbrowser, "open", browser(lambda q: f"error=access_denied&state={q['state']}")), contextlib.redirect_stdout(io.StringIO()):
+    assert "Google refused the sign-in (access_denied)" in refused(lambda: mail_source.login(client_path, tokdir))
+with um.patch.object(mail_source.webbrowser, "open", browser()), um.patch.object(FakeGoogle, "no_refresh", True), contextlib.redirect_stdout(io.StringIO()):
+    assert "sent no refresh token" in refused(lambda: mail_source.login(client_path, tokdir))
+with um.patch.object(mail_source.webbrowser, "open", browser()), um.patch.object(FakeGoogle, "forbid", True), contextlib.redirect_stdout(io.StringIO()):
+    assert "Gmail API 403: Gmail API has not been used in project 1" in refused(lambda: mail_source.login(client_path, tokdir))
+assert not os.path.exists(tok_path)
+assert refused(lambda: mail_source._wait_for_code("s", lambda uri: None, timeout=1)).startswith("RuntimeError: No sign-in came back")
+missing, web = os.path.join(gdir, "nope.json"), os.path.join(gdir, "web.json")
+json.dump({"web": {"client_id": "cid"}}, open(web, "w"))
+assert refused(lambda: mail_source.login(missing, tokdir)) == f"RuntimeError: No OAuth client at {missing}: download the " \
+    "Desktop app client JSON (README, Gmail without an app password) or set GOOGLE_CLIENT_FILE"
+assert refused(lambda: mail_source.login(web, tokdir)) == f"RuntimeError: {web} is not a Desktop app client: create one of type Desktop app"
+with um.patch.object(mail_source.webbrowser, "open", browser()), contextlib.redirect_stdout(io.StringIO()):
+    assert mail_source.login(client_path, tokdir) == "a@example.com"
+open(os.path.join(tokdir, "notes.txt"), "w").close()  # only saved sign-ins count as accounts
+assert [a for a, _ in station.mailboxes()] == ["a@example.com"]
+# Gmail API: the same alerts as over IMAP, from both result pages; a second run downloads no bodies
+imap_thread = gc.execute("select thread from replies where job_id='g1'").fetchone()[0]
+gc.execute("delete from mails"); gc.execute("delete from replies"); gc.execute("delete from jobs where id like '5%'")
+raw_gets = lambda: [p for m, p, q in FakeGoogle.calls if q.get("format") == "raw"]
+assert station.collect_alerts(gc) == "a@example.com: 3 new jobs"
+assert {r[0] for r in gc.execute("select id from jobs where id like '5%'")} == {"5000000001", "5000000002", "5000000003"}
+assert {r[0] for r in gc.execute("select id from mails")} == {"<alert1@li>", "<alert2@li>", "a@example.com:m2"}
+assert any(q.get("pageToken") == "p2" for m, p, q in FakeGoogle.calls)
+FakeGoogle.calls.clear()
+assert station.collect_alerts(gc) == "a@example.com: 0 new jobs" and raw_gets() == []
+# Gmail API replies: the plain Gmail query, the reply sorted, its thread stored in decimal like IMAP's
+assert station.collect_replies(gc) == "1 new replies"
+assert [q["q"] for m, p, q in FakeGoogle.calls if p.endswith("/messages")][-1] == '"Initech" after:2026/11/02 -from:jobalerts-noreply@linkedin.com'
+assert tuple(gc.execute("select kind, thread from replies where job_id='g1'").fetchone()) == ("interview", imap_thread)
+FakeGoogle.calls.clear()
+assert station.collect_replies(gc) == "0 new replies" and raw_gets() == []
+# an expired access token is refreshed and saved; a 401 before expiry refreshes once and retries
+saved = json.load(open(tok_path))
+json.dump({**saved, "expires_at": 0}, open(tok_path, "w"))
+FakeGoogle.calls.clear()
+assert station.collect_alerts(gc) == "a@example.com: 0 new jobs"
+refreshes = lambda: [f for m, p, f in FakeGoogle.calls if m == "POST"]
+assert [f["grant_type"] for f in refreshes()] == ["refresh_token"]
+now_saved = json.load(open(tok_path))
+assert now_saved["access_token"] == FakeGoogle.access != saved["access_token"] and now_saved["expires_at"] > time.time() + 3000
+assert now_saved["refresh_token"] == "refresh-1"
+FakeGoogle.access, FakeGoogle.calls[:] = "revoked-elsewhere", []
+assert station.collect_alerts(gc) == "a@example.com: 0 new jobs" and len(refreshes()) == 1
+assert json.load(open(tok_path))["access_token"] == FakeGoogle.access
+# other API errors carry Google's message so the fix is visible
+with um.patch.object(FakeGoogle, "forbid", True):
+    assert station.collect_alerts(gc) == "a@example.com: error: RuntimeError: Gmail API 403: Gmail API has not been used in project 1 before"
+# a token endpoint that is down is not a lapsed sign-in
+FakeGoogle.access = "stale"
+with um.patch.object(FakeGoogle, "refuse", 500):
+    assert station.collect_alerts(gc).startswith("a@example.com: error: HTTPError: HTTP Error 500")
+# a revoked sign-in (400 invalid_grant, or 401): the status line, the Server page and the brief say sign in again
+SIGN = "a@example.com: error: SignInNeeded: sign in again: python station.py gmail-login"
+with um.patch.object(FakeGoogle, "refuse", 401):
+    assert station.collect_alerts(gc) == SIGN
+FakeGoogle.refuse = 400
+assert station.collect_alerts(gc) == SIGN and station.collect_replies(gc) == SIGN + "; 0 new replies"
+row = {r["name"]: r for r in station.mail_status(gc)}["a@example.com"]
+assert row["err"] == "SignInNeeded: sign in again: python station.py gmail-login"
+assert "Gmail a@example.com: sign in again: python station.py gmail-login" in station.brief_facts(gc)["problems"]
+with um.patch.object(station, "DB", os.path.join(tmp, "gmail.db")):
+    gsrv = ThreadingHTTPServer(("127.0.0.1", 0), station.Handler)
+    threading.Thread(target=gsrv.serve_forever, daemon=True).start()
+    stats = urllib.request.urlopen(f"http://127.0.0.1:{gsrv.server_port}/api/stats", timeout=10).read().decode()
+    gsrv.shutdown(); gsrv.server_close()
+assert [s["err"] for s in json.loads(stats)["sources"] if s["name"] == "a@example.com"] == [row["err"]]
+assert "Traceback" not in stats + SIGN + json.dumps(station.brief_facts(gc))
+FakeGoogle.refuse = 0
+# IMAP mailboxes' errors never reach the brief
+assert not [p for p in station.brief_facts(gc)["problems"] if "bad@example.com" in p]
+# Station only ever reads: GETs on profile, messages and messages/<id>
+FakeGoogle.calls.clear()
+station.collect_alerts(gc); station.collect_replies(gc)
+with um.patch.object(mail_source.webbrowser, "open", browser()), contextlib.redirect_stdout(io.StringIO()):
+    mail_source.login(client_path, tokdir)
+api = {(m, re.sub(r"/m\d+$", "/<id>", p)) for m, p, q in FakeGoogle.calls if p.startswith("/gmail/")}
+assert api == {("GET", "/gmail/v1/users/me/profile"), ("GET", "/gmail/v1/users/me/messages"),
+               ("GET", "/gmail/v1/users/me/messages/<id>")}, api
+fgo.shutdown(); fgo.server_close()
+mail_source.GMAIL_API, station.GMAIL_TOKENS = saved_api, saved_tokens
 for k, v in saved_env.items():  # later sections see the environment they had before
     if v is None:
         os.environ.pop(k, None)

@@ -2,7 +2,7 @@
 """Station: job alerts and company boards -> local pre-evaluation -> career-ops scoring (PC worker),
 plus live monitoring of the phone it runs on. One SQLite file, one process.
 
-Usage: python station.py serve | collect | digest | watchdog
+Usage: python station.py serve | collect | digest | watchdog | gmail-login
 Standard library only, so it runs on Termux with just `pkg install python`.
 """
 import base64, io, zipfile, email, email.header, email.utils, html, json, os, re, sqlite3, sys, time
@@ -18,6 +18,7 @@ sys.modules.setdefault("station", sys.modules[__name__])  # extras import this m
 DB = os.path.join(HOME, "station.db")
 LOGOS = os.path.join(HOME, "logos")
 FILES = os.path.join(HOME, "files")
+GMAIL_TOKENS = os.path.join(HOME, "gmail_tokens")  # one saved read-only sign-in per address (GMAIL_AUTH=oauth)
 DAY = 86400
 TREND_MIN = 30  # job-market charts appear once this many jobs have been read
 
@@ -160,13 +161,30 @@ def add_job(c, jid, alert):
               (jid, f"https://www.linkedin.com/jobs/view/{jid}/", alert, now()))
 
 
+def google_client_file():
+    """The Desktop app OAuth client downloaded from Google Cloud; relative paths are next to station.py."""
+    return os.path.join(HOME, env("GOOGLE_CLIENT_FILE", "google_client.json"))
+
+
+def gmail_auth():
+    """How Gmail is read: imap (app passwords, the default) or oauth (a read-only sign-in per address)."""
+    auth = env("GMAIL_AUTH", "imap")
+    if auth not in ("imap", "oauth"):
+        raise ValueError(f"GMAIL_AUTH must be imap or oauth, not '{auth}'; fix it in .env")
+    return auth
+
+
 def mailboxes():
     """(address, connect) for each Gmail account; connect() is the only part that touches the network."""
+    if gmail_auth() == "oauth":
+        client = google_client_file()
+        return [(address, lambda path=path: mail_source.GmailMailbox(path, client))
+                for address, path in mail_source.token_files(GMAIL_TOKENS).items()]
     return [(user, lambda user=user, pw=pw: mail_source.ImapMailbox(user, pw)) for user, pw in gmail_accounts()]
 
 
 def no_mailbox_hint():
-    return "skipped: set GMAIL_ACCOUNTS"
+    return "skipped: run python station.py gmail-login" if gmail_auth() == "oauth" else "skipped: set GMAIL_ACCOUNTS"
 
 
 def read_each_mailbox(c, read):
@@ -2294,6 +2312,8 @@ def brief_facts(c):
     problems = ([f"server battery {h['batt'].get('pct')}% and not charging"] if h["low"] else []) \
         + ([f"server running hot at {h['temp']:.0f} °C"] if h["hot"] else []) \
         + ([f"{fails} local model call{'s' * (fails != 1)} failed"] if fails else []) \
+        + [f"Gmail {row['name']}: {mail_source.SIGN_IN_AGAIN}" for row in mail_status(c)
+           if mail_source.SIGN_IN_AGAIN in (row.get("err") or "")] \
         + sum(hooks("problems", c, since), [])
     return {"new": c.execute("select count(*) from jobs where seen_at>=?", (since,)).fetchone()[0],
             "strong": [{"id": j["id"], "title": j["title"], "company": j["company"], "city": city(j["location"] or ""),
@@ -3551,6 +3571,8 @@ def main():
     elif cmd == "digest":
         with db() as c:
             send_digest(c)
+    elif cmd == "gmail-login":
+        print(f"signed in as {mail_source.login(google_client_file(), GMAIL_TOKENS)}")
     else:
         with db() as c:
             if not any(hooks("cli", cmd, c)):

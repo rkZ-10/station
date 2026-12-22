@@ -434,6 +434,7 @@ test suite has a minimal example.
 | `python station.py digest` | Writes today's brief if needed and pushes it |
 | `python station.py watchdog` | Starts `serve` if it isn't running (Linux and Termux) |
 | `python station.py collect` | One manual pass of the collectors |
+| `python station.py gmail-login` | One-time read-only Gmail sign-in in the browser, for `GMAIL_AUTH=oauth` |
 | `python worker.py` | One PC worker run (career-ops scoring and CVs) |
 | `python test_station.py` | The test suite: temporary databases and fake servers, no network or model needed |
 
