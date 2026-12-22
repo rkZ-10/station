@@ -212,6 +212,16 @@ How each key is read:
     `disqualify`, flags with `disqualify`, and ad language.
   - When a disqualifier remains, the usual 2.5 cap and FAIL apply, and the 3.5 minimum doesn't.
 - **Weights** multiply the role, pay, location and CV-match parts.
+- **Keys that can't be off.** `archetypes` and `weights` set to `null` or `[]` are errors, because the model needs
+  role types to choose from and the score needs its weights.
+- **Defaults inside keys.** `pay.neutral` left out, `null` or `0` means 3.5. A profile with no location rules, or
+  none that fits a job, scores the location a neutral 3.5 with the text "in {country}".
+- **Reason text.** `floor_reason` and a band's `note` are format strings with `{salary}` (bottom of the range),
+  `{salary_max}` (top), `{floor}` and `{country}`. A missing `floor_reason` reads "pay below the floor of N".
+- **Reason order.** Title, years, archetype, flags in profile order, ad language, stacks, then the pay floor. Today
+  the ad-language check shared a slot with the Dutch/German flag, so in the one case where the ad check fires, the
+  flag is false and the clearance flag is true, "needs Dutch/German" now comes after "security clearance". Scores
+  and verdicts don't change.
 
 The INR pay rule the owner asked for is written like this, using the general fields:
 
@@ -308,7 +318,8 @@ profile has stacks, and `sponsors_visa` (a boolean) if a location rule has `spon
    - `company_pay` leaves out archetypes that disqualify.
    - `level_what` uses `role_label`. `estimate_salary`'s trend fallback uses the first archetype's label, which is
      "data analyst" by default, as today.
-8. **`rescore`.** One `update` on the jobs it may reset, one `update jobs set pay=null where pay='{}'`, and
+8. **`rescore`.** One `update` on the jobs it may reset (only those with a `pre_verdict`, so `N` counts jobs that
+   had a quick score), one `update jobs set pay=null where pay='{}'`, and
    `meta(c, "calib", {**calib, "live": None})`. `main()` gets `elif cmd == "rescore"`, which prints
    `reset N jobs; they are judged again with <profile path> as the model gets to them`. The usage docstring lists
    `rescore`.
@@ -409,8 +420,16 @@ It rejects figures near `NOT_PAY` words, using the same sentence test as `stated
   - A disqualifying archetype shows its reason.
   - Any other archetype reads "a related role, not one of your targets".
   - The no-facts sentence reads: `The title contains "X", which the scoring profile treats as a senior title, so
-    the server marked it a fail without running the model.`
-  - The "no hard disqualifiers" sentence lists the profile's flag reasons.
+    the server marked it a fail without running the model: its title rules skip senior roles.` The reason comes
+    from the job's stored `pre_reasons`, and "senior" is that reason without a trailing "title". The last clause
+    keeps the existing `job_detail` assert on "senior roles" passing unedited.
+  - The "no hard disqualifiers" sentence lists the profile's flag reasons: `No hard disqualifiers (it checked for:
+    no sponsorship, ...), and it asks for N years of experience.` An always-pass company adds that the score is at
+    least 3.5.
+  - Flags get their own sentence, `Worth checking: on-site.`
+  - Stated pay that no rule covers reads `The ad states €30,000 a year, but no pay rule covers it here, so pay
+    counts as a neutral 3.5/5`. A range shows both ends (`£50,000 to £70,000 a year`).
+  - The weights in the sentences (35%, 25%, ...) come from the profile.
   - The location text stays exact through `says`.
 - **`rescore` also drops the live calibration table.** It was fitted to scores under the old profile, and the next
   nightly `calibrate` fits a new one. It also clears `pay='{}'` misses, so ads already read with LPA pay are priced.

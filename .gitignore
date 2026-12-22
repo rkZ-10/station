@@ -12,6 +12,9 @@ cv_builder.py
 .env
 *.env
 !.env.example
+# Personal scoring profiles (PROFILE in .env); profiles/uk-data-analyst.json is the committed default
+profile.json
+profiles/*.local.json
 # Gmail sign-in: the OAuth client downloaded from Google Cloud, and the saved read-only tokens
 google_client*.json
 gmail_tokens/

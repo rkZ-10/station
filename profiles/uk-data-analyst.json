@@ -1,0 +1,37 @@
+{
+  "about": "Junior UK/EU data roles: the rules Station shipped with.",
+  "wanted_titles": ["\\bdata (scien|analy|engineer)|analytics|machine learning|\\bml\\b|\\bai (engineer|scientist)|applied scientist|research scientist|business intelligence|\\bbi (developer|analyst|engineer)|insights? analyst|quantitative (analyst|research)|decision scien"],
+  "archetypes": [
+    {"id": "data_analyst", "label": "data analyst", "hint": "incl. BI analyst", "score": 4.5},
+    {"id": "data_scientist", "label": "data scientist", "hint": "incl. applied scientist", "score": 4.5},
+    {"id": "ml_engineer", "label": "machine learning engineer", "hint": "incl. AI engineer", "score": 4.5},
+    {"id": "analytics_engineer", "label": "analytics engineer", "score": 4.5},
+    {"id": "other_data_or_ai", "label": "data or AI", "hint": "another data/AI role", "score": 3.0},
+    {"id": "not_data", "label": "non-data", "hint": "main skill outside data/ML, e.g. sales, pure front-end, hardware",
+     "score": 1.0, "disqualify": "not a data/ML role"}],
+  "title_disqualifiers": {"patterns": ["\\b(senior|sr\\.?|snr\\.?|lead|principal|staff|head|manager|director|vp)\\b"],
+                          "reason": "senior title"},
+  "max_years": 4,
+  "locations": [
+    {"country": "United Kingdom", "mode": "remote", "score": 5.0, "says": "fully remote in the UK"},
+    {"country": "United Kingdom", "near_home": true, "score": 4.75, "says": "near home"},
+    {"country": "United Kingdom", "score": 3.25, "says": "elsewhere in the UK, so a move or commute"},
+    {"country": "Netherlands", "score": 3.75, "says": "in {country}, an English-speaking relocation option"},
+    {"country": "Ireland", "score": 3.75, "says": "in {country}, an English-speaking relocation option"},
+    {"country": "Germany", "score": 3.25, "says": "in Germany, a relocation option"},
+    {"score": 1.0, "says": "in {country}, outside your target countries"}],
+  "pay": {"neutral": 3.5, "rules": [
+    {"currency": "GBP", "bands": [{"from": 0, "score": 2.0, "note": "salary £{salary:,} under £30k"},
+                                  {"from": 30000, "score": 4.5}]},
+    {"currency": "EUR", "floor_by_country": {"Netherlands": 52284, "Ireland": 40904, "Germany": 45934},
+     "floor_reason": "€{salary:,} below {country} permit minimum", "bands": [{"from": 0, "score": 4.5}]}]},
+  "stacks": [],
+  "flags": [
+    {"field": "no_sponsorship", "ask": "true only if the ad says it cannot sponsor visas or applicants must already have the right to work", "disqualify": "no sponsorship"},
+    {"field": "needs_dutch_or_german", "ask": "true if Dutch or German is required (fluent, C1, native)", "disqualify": "needs Dutch/German"},
+    {"field": "security_clearance", "ask": "true if an active clearance (SC, DV, etc.) is required", "disqualify": "security clearance"}],
+  "ad_language": {"words": ["und", "der", "die", "wir", "mit", "für", "het", "een", "voor", "wij", "zijn", "jij"],
+                  "reason": "needs Dutch/German"},
+  "always_pass": [],
+  "weights": {"role": 0.35, "pay": 0.25, "location": 0.25, "cv": 0.15}
+}

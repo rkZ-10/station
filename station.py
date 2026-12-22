@@ -2,12 +2,12 @@
 """Station: job alerts and company boards -> local pre-evaluation -> career-ops scoring (PC worker),
 plus live monitoring of the phone it runs on. One SQLite file, one process.
 
-Usage: python station.py serve | collect | digest | watchdog | gmail-login
+Usage: python station.py serve | collect | digest | watchdog | gmail-login | rescore
 Standard library only, so it runs on Termux with just `pkg install python`.
 """
 import base64, io, zipfile, email, email.header, email.utils, html, json, os, re, sqlite3, sys, time
 import socket, threading, urllib.error, urllib.parse, urllib.request
-import access, importlib, mail_source, monitor
+import access, importlib, mail_source, monitor, scoring_profile
 socket.setdefaulttimeout(60)
 from collections import Counter, defaultdict
 from datetime import datetime, timedelta
@@ -390,9 +390,12 @@ def check_closed(c, budget=150):
 
 # ---------- jobs straight from company job boards, newest first (no waiting for alert emails) ----------
 
-ROLE_TITLE = re.compile(r"\bdata (scien|analy|engineer)|analytics|machine learning|\bml\b|\bai (engineer|scientist)|"
-                        r"applied scientist|research scientist|business intelligence|\bbi (developer|analyst|engineer)|"
-                        r"insights? analyst|quantitative (analyst|research)|decision scien", re.I)
+def wanted_title(title):
+    """Whether a board or search result is the kind of role the scoring profile looks for (wanted_titles)."""
+    pats = scoring_profile.active()["wanted_titles"]
+    return not pats or re.search("|".join(pats), title or "", re.I) is not None
+
+
 DEFAULT_SOURCES = [
     {"name": "Experian", "type": "smartrecruiters", "id": "Experian", "country": "gb"},
     {"name": "Google", "type": "google", "location": "United Kingdom",
@@ -431,7 +434,7 @@ def from_smartrecruiters(src, c):
                "posted_at": int(datetime.fromisoformat(r["releasedDate"].replace("Z", "+00:00")).timestamp()) if r.get("releasedDate") else now(),
                "seniority": (r.get("experienceLevel") or {}).get("label", ""),
                "url": f"https://jobs.smartrecruiters.com/{src['id']}/{r['id']}"}
-        if ROLE_TITLE.search(job["title"]) and not c.execute("select 1 from jobs where id=?", (jid,)).fetchone():
+        if wanted_title(job["title"]) and not c.execute("select 1 from jobs where id=?", (jid,)).fetchone():
             d = get_json(f"{base}/{r['id']}")
             secs = (d.get("jobAd") or {}).get("sections") or {}
             job["jd"] = "\n\n".join(strip_tags((secs.get(k) or {}).get("text") or "")
@@ -462,7 +465,7 @@ def from_google(src, c):
         page = get("https://www.google.com/about/careers/applications/jobs/results/?"
                    + urllib.parse.urlencode({"q": q, "location": src["location"], "sort_by": "date"}))[0].decode("utf-8", "replace")
         for r in google_rows(page):
-            if r[0] in seen or not ROLE_TITLE.search(r[1] or ""):
+            if r[0] in seen or not wanted_title(r[1]):
                 continue
             if not any(l and len(l) > 5 and l[5] == src.get("country", "GB") for l in (r[9] or [])):
                 continue  # multi-city roles match any search: keep those with an office in the country
@@ -562,7 +565,7 @@ def from_workday(src, c):
         for p in post_json(f"{base}/jobs", {"appliedFacets": {}, "limit": 20, "offset": 0, "searchText": q}).get("jobPostings", []):
             path = p.get("externalPath", "")
             jid = f"wd:{src['tenant']}:{path.rsplit('_', 1)[-1] or path}"
-            if jid in seen or not ROLE_TITLE.search(p.get("title", "")) or not in_country(p.get("locationsText", ""), src):
+            if jid in seen or not wanted_title(p.get("title")) or not in_country(p.get("locationsText", ""), src):
                 continue
             seen.add(jid)
             job = {"id": jid, "title": p["title"], "company": src["name"], "location": p.get("locationsText", ""),
@@ -646,7 +649,7 @@ def store_found(c, src, jobs):
     """New matching roles from one source go in; known ones and duplicates are skipped. Returns how many were new."""
     new = 0
     for j in jobs:
-        if not ROLE_TITLE.search(j["title"]) or c.execute("select 1 from jobs where id=?", (j["id"],)).fetchone():
+        if not wanted_title(j["title"]) or c.execute("select 1 from jobs where id=?", (j["id"],)).fetchone():
             continue
         if duplicate_of(c, j):
             continue
@@ -839,10 +842,13 @@ def ingest_li_page(c, jid, page):
 
 
 # ---------- local pre-evaluation (career-ops' cheap first steps, on the server) ----------
-# The rules come from career-ops' modes/_brief.md: hard DQs, location scoring, comp, weights 35/25/25/15.
+# The rules come from the scoring profile (scoring_profile.py, PROFILE in .env): hard DQs, location and pay rules,
+# weights. The default profile, profiles/uk-data-analyst.json, holds the rules Station shipped with.
 
-SENIOR = re.compile(r"\b(senior|sr\.?|snr\.?|lead|principal|staff|head|manager|director|vp)\b", re.I)
-PERMIT_EUR = {"Netherlands": 52284, "Ireland": 40904, "Germany": 45934}  # 2026 minimums, per _brief.md
+SENIOR = re.compile(r"\b(senior|sr\.?|snr\.?|lead|principal|staff|head|manager|director|vp)\b", re.I)  # level() only
+TRAVEL_PENALTY, DQ_CAP, ALWAYS_PASS_MIN = 0.75, 2.5, 3.5
+NEUTRAL_PAY = 3.5  # pay.neutral when the profile leaves it out
+NO_LOCATION_RULE = {"score": 3.5, "says": "in {country}"}  # a profile with no location rules scores every place neutral
 
 
 def home_cities():
@@ -887,53 +893,6 @@ def country(location):
     return CITY_COUNTRY.get(first, "Other")
 
 
-def location_score(location, remote):
-    l, ctry = (location or "").lower(), country(location)
-    if ctry == "United Kingdom":
-        return 5.0 if remote else 4.75 if any(k in l for k in home_cities()) else 3.25
-    return {"Netherlands": 3.75, "Ireland": 3.75, "Germany": 3.25}.get(ctry, 1.0)
-
-
-def foreign_language_ad(jd):
-    words = re.findall(r"[a-zäöüß]+", (jd or "").lower())
-    hits = sum(w in {"und", "der", "die", "wir", "mit", "für", "het", "een", "voor", "wij", "zijn", "jij"} for w in words)
-    return len(words) > 80 and hits / len(words) > 0.04
-
-
-ARCHETYPES = ["data_analyst", "data_scientist", "ml_engineer", "analytics_engineer", "other_data_or_ai", "not_data"]
-FACTS_SCHEMA = {"type": "object", "required": [
-    "archetype", "years_required", "no_sponsorship", "needs_dutch_or_german", "security_clearance", "fully_remote",
-    "high_travel", "salary_per_year", "currency", "cv_match", "missing_tools"], "properties": {
-    "archetype": {"enum": ARCHETYPES},
-    "years_required": {"type": "integer", "minimum": 0, "maximum": 30},
-    "no_sponsorship": {"type": "boolean"}, "needs_dutch_or_german": {"type": "boolean"},
-    "security_clearance": {"type": "boolean"}, "fully_remote": {"type": "boolean"}, "high_travel": {"type": "boolean"},
-    "salary_per_year": {"type": "integer", "minimum": 0},
-    "currency": {"enum": ["GBP", "EUR", "USD", "INR", "other", "none"]},
-    "cv_match": {"type": "integer", "minimum": 1, "maximum": 5},
-    "missing_tools": {"type": "array", "maxItems": 4, "items": {"type": "string", "maxLength": 30}}}}
-
-PRE_PROMPT = """You read one job ad for this candidate and fill in facts about it. Answer only from the ad.
-
-Candidate: {candidate}
-
-Fields:
-- archetype: data_analyst (incl. BI analyst), data_scientist (incl. applied scientist), ml_engineer (incl. AI
-  engineer), analytics_engineer, other_data_or_ai (another data/AI role), not_data (main skill outside data/ML,
-  e.g. sales, pure front-end, hardware)
-- years_required: minimum years of experience the ad asks for, 0 if not stated
-- no_sponsorship: true only if the ad says it cannot sponsor visas or applicants must already have the right to work
-- needs_dutch_or_german: true if Dutch or German is required (fluent, C1, native)
-- security_clearance: true if an active clearance (SC, DV, etc.) is required
-- fully_remote: true only if the job is fully remote
-- high_travel: true if travel is over 25% of the time
-- salary_per_year: the lowest yearly salary stated, 0 if none; currency: its currency, or none
-- cv_match: 1-5, how well the candidate's skills cover the ad's must-haves (5 = nearly all, 1 = almost none)
-- missing_tools: up to 4 technologies the ad requires that are not in the candidate's skill list, as bare names
-  (e.g. "Spark", "dbt", "Tableau", "AWS"). Only tools, languages and platforms: never degrees, years, visas,
-  languages spoken or work arrangements. Empty list if none."""
-
-
 NUM = re.compile(r"\d[\d,]*(?:\.\d+)?")
 
 
@@ -973,11 +932,13 @@ def llm_json(system, text, schema, c=None, ok=lambda d: True, max_tokens=200, ta
 
 
 def llm_facts(job, c=None):
+    prof = scoring_profile.active()
     text = (f"Title: {job['title']}\nCompany: {job['company']}\nLocation: {job['location']}\n"
             f"Seniority: {job['seniority']}\n\n{(job['jd'] or '')[:5000]}")
-    prompt = PRE_PROMPT.replace("{candidate}", env("CANDIDATE", "not described (set CANDIDATE in .env)"))
-    return llm_json(prompt, text, FACTS_SCHEMA, c, lambda f: f.get("archetype") in ARCHETYPES,
-                    task=f"Pre-evaluating {job['title']} at {job['company']}")
+    prompt = scoring_profile.facts_prompt(prof).replace("{candidate}", env("CANDIDATE", "not described (set CANDIDATE in .env)"))
+    kinds = {a["id"] for a in prof["archetypes"]}
+    return llm_json(prompt, text, scoring_profile.facts_schema(prof), c, lambda f: f.get("archetype") in kinds,
+                    max_tokens=300, task=f"Pre-evaluating {job['title']} at {job['company']}")
 
 
 NOT_A_TOOL = re.compile(r"msc|degree|master|phd|bachelor|year|experience|visa|sponsor|english|remote|on-?site|hybrid|"
@@ -989,45 +950,141 @@ def missing_tools(f):
     return [t.strip() for t in raw if t and t.strip() and not NOT_A_TOOL.search(t)][:4]
 
 
+def foreign_language_ad(jd, words):
+    """An ad written mostly in another language: over 80 words, more than 4% of them from the profile's word list."""
+    found = re.findall(r"[a-zäöüß]+", (jd or "").lower())
+    hits = sum(w in words for w in found)
+    return len(found) > 80 and hits / len(found) > 0.04
+
+
+def work_mode(f):
+    """remote, hybrid, onsite or not stated. Facts read before work_mode existed only said whether it was fully remote."""
+    if "work_mode" in f:
+        return f["work_mode"]
+    return "remote" if f["fully_remote"] else "not stated"
+
+
+def always_pass(job):
+    """The company is on the profile's always_pass list (for example, where you have a referral)."""
+    names = scoring_profile.active()["always_pass"]
+    return bool(names) and any(mentions(core_name(n), core_name(job["company"])) for n in names)
+
+
+def title_disqualifier(job):
+    """The part of the title a title rule matches ("Lead"), or None. Applies to always-pass companies too."""
+    rule = scoring_profile.active()["title_disqualifiers"]
+    m = rule and re.search("|".join(rule["patterns"]), job["title"] or "", re.I)
+    return m[0] if m and m[0] else None
+
+
+def location_rule(job, f):
+    """The profile's first location rule whose conditions all fit the job; a neutral one if none does."""
+    ctry, where = country(job["location"]), (job["location"] or "").lower()
+    for rule in scoring_profile.active()["locations"] or []:
+        if (rule.get("country") in (None, ctry) and rule.get("mode") in (None, work_mode(f))
+                and (not rule.get("cities") or any(x.lower() in where for x in rule["cities"]))
+                and (not rule.get("near_home") or any(k in where for k in home_cities()))
+                and (not rule.get("sponsored") or f.get("sponsors_visa") is True)):
+            return rule
+    return NO_LOCATION_RULE
+
+
+def pay_rule(f, ctry):
+    """The first pay rule for the ad's currency that covers the job's country."""
+    pay = scoring_profile.active()["pay"] or {}
+    return next((r for r in pay.get("rules") or [] if r["currency"] == f["currency"]
+                 and (not r.get("floor_by_country") or ctry in r["floor_by_country"])), None)
+
+
+def pay_score(f, ctry):
+    """(score, disqualifiers, notes, currency judged). A floor checks the bottom of the stated range, or the top with
+    floor_on "highest"; the band is read from the bottom. No stated pay, or no rule for it, is neutral."""
+    neutral = ((scoring_profile.active()["pay"] or {}).get("neutral") or NEUTRAL_PAY)
+    lo = f["salary_per_year"]
+    hi = f.get("salary_max") or lo  # facts read before salary_max existed held one figure
+    rule = pay_rule(f, ctry) if lo else None
+    if rule is None:
+        return neutral, [], [], None
+    floor = (rule.get("floor_by_country") or {}).get(ctry, rule.get("floor"))
+    words = {"salary": lo, "salary_max": hi, "floor": floor, "country": ctry}
+    dq = []
+    if floor and (hi if rule.get("floor_on") == "highest" else lo) < floor:
+        dq.append((rule.get("floor_reason") or "pay below the floor of {floor:,}").format(**words))
+    band = max((b for b in rule["bands"] if b["from"] <= lo), key=lambda b: b["from"], default=None)
+    if band is None:
+        return neutral, dq, [], rule["currency"]
+    return band["score"], dq, [band["note"].format(**words)] if band.get("note") else [], rule["currency"]
+
+
+def years_reason(f):
+    most = scoring_profile.active()["max_years"]
+    return f"asks {f['years_required']}+ years" if most is not None and f["years_required"] > most else None
+
+
+def raised_by(entry, dq, flags):
+    """A flag or stack entry that matched adds its disqualifier, or else its flag."""
+    if entry.get("disqualify"):
+        dq.append(entry["disqualify"])
+    else:
+        flags.append(entry["flag"])
+
+
+def fact_checks(job, f):
+    """(disqualifiers, flags) the facts raise under the profile: years, role type, flag fields, ad language, stacks."""
+    prof = scoring_profile.active()
+    kind = scoring_profile.archetype(prof, f["archetype"])
+    if kind is None:
+        raise KeyError(f["archetype"])  # read under another profile
+    dq, flags = [years_reason(f), kind.get("disqualify")], []
+    for entry in prof["flags"] or []:
+        if f[entry["field"]]:
+            raised_by(entry, dq, flags)
+    lang = prof["ad_language"]
+    if lang and foreign_language_ad(job["jd"], set(lang["words"])):
+        dq.append(lang["reason"])
+    stack = {x.lower() for x in f["primary_stack"]} if prof["stacks"] else set()
+    for entry in prof["stacks"] or []:
+        if stack & {n.lower() for n in entry["names"]}:
+            raised_by(entry, dq, flags)
+    return [d for d in dq if d], flags
+
+
+def verdict_for(score, dq):
+    return "FAIL" if dq or score < 3.0 else "PASS" if score >= 3.5 else "MARGINAL"
+
+
 def score_parts(job, f):
     """Every number the server's score is built from, so the score and its explanation can't disagree."""
-    dq, notes = [], []
-    if SENIOR.search(job["title"] or ""):
-        dq.append("senior title")
-    if f["years_required"] >= 5:
-        dq.append(f"asks {f['years_required']}+ years")
-    if f["archetype"] == "not_data":
-        dq.append("not a data/ML role")
-    if f["no_sponsorship"]:
-        dq.append("no sponsorship")
-    if f["needs_dutch_or_german"] or foreign_language_ad(job["jd"]):
-        dq.append("needs Dutch/German")
-    if f["security_clearance"]:
-        dq.append("security clearance")
-    arch = {"other_data_or_ai": 3.0, "not_data": 1.0}.get(f["archetype"], 4.5)
-    ctry, sal = country(job["location"]), f["salary_per_year"]
-    comp = 3.5
-    if sal and f["currency"] == "GBP":
-        comp = 2.0 if sal < 30000 else 4.5
-        if sal < 30000:
-            notes.append(f"salary £{sal:,} under £30k")
-    elif sal and f["currency"] == "EUR" and ctry in PERMIT_EUR:
-        comp = 4.5
-        if sal < PERMIT_EUR[ctry]:
-            dq.append(f"€{sal:,} below {ctry} permit minimum")
-    loc = location_score(job["location"], f["fully_remote"]) - (0.75 if f["high_travel"] else 0)
-    score = 0.35 * arch + 0.25 * comp + 0.25 * loc + 0.15 * f["cv_match"] - 0.5 * bool(notes)
+    prof = scoring_profile.active()
+    dq, flags = fact_checks(job, f)
+    if title_disqualifier(job):
+        dq.insert(0, prof["title_disqualifiers"]["reason"])
+    ctry = country(job["location"])
+    comp, pay_dq, notes, pay_cur = pay_score(f, ctry)
+    place = location_rule(job, f)
+    if place.get("flag"):
+        flags.append(place["flag"])
+    arch = scoring_profile.archetype(prof, f["archetype"])["score"]
+    loc = place["score"] - (TRAVEL_PENALTY if f["high_travel"] else 0)
+    w = prof["weights"]
+    score = w["role"] * arch + w["pay"] * comp + w["location"] * loc + w["cv"] * f["cv_match"] - 0.5 * bool(notes)
+    passes = always_pass(job)
+    waived = (years_reason(f), *pay_dq) if passes else ()  # an always-pass company skips the years and pay floor
+    dq = list(dict.fromkeys(d for d in dq + pay_dq if d not in waived))
     if dq:
-        score = min(score, 2.5)
-    verdict = "FAIL" if dq or score < 3.0 else "PASS" if score >= 3.5 else "MARGINAL"
-    return dict(dq=dq, notes=notes, arch=arch, comp=comp, loc=loc, country=ctry, salary=sal, score=round(score, 2),
-                verdict=verdict)
+        score = min(score, DQ_CAP)
+    elif passes:
+        score = max(score, ALWAYS_PASS_MIN)
+    return dict(dq=dq, notes=notes, flags=list(dict.fromkeys(flags)),
+                arch=arch, comp=comp, loc=loc, country=ctry, salary=f["salary_per_year"], score=round(score, 2),
+                verdict=verdict_for(score, dq), pay_currency=pay_cur)
 
 
 def score_job(job, f):
-    """(score, verdict, reasons) from the model's facts, using career-ops' triage rules."""
+    """(score, verdict, reasons) from the model's facts, using the scoring profile's rules."""
     p = score_parts(job, f)
-    reasons = p["dq"] + p["notes"] + [f"{f['archetype'].replace('_', ' ')}", p["country"], f"CV match {f['cv_match']}/5"]
+    reasons = p["dq"] + p["notes"] + p["flags"] + [f"{f['archetype'].replace('_', ' ')}", p["country"],
+                                                    f"CV match {f['cv_match']}/5"]
     if missing_tools(f):
         reasons.append("missing: " + ", ".join(missing_tools(f)))
     return p["score"], p["verdict"], "; ".join(reasons)
@@ -1075,7 +1132,7 @@ def cal_apply(cal, job, f, raw, dq):
     lv = set(cal_levels(job, f, set(cal["cities"])))
     hits = [t for t in cal["table"] if (t["factor"], t["level"]) in lv]
     score = round(max(0.0, min(5.0, raw + sum(t["adj"] for t in hits))), 2)
-    verdict = "FAIL" if dq or score < 3.0 else "PASS" if score >= 3.5 else "MARGINAL"
+    verdict = verdict_for(score, dq)
     note = ", ".join(f"{t['level'].replace('_', ' ')} {t['adj']:+.1f} (career-ops passed {t['passed']} of {t['n']})"
                      for t in hits)
     return score, verdict, note
@@ -1110,7 +1167,7 @@ def cal_agree(cal, rows):
     hit = 0
     for r in rows:
         s, v, _ = cal_apply(cal, r["job"], r["f"], r["raw"], r["dq"])
-        v = v or ("FAIL" if r["dq"] or s < 3.0 else "PASS" if s >= 3.5 else "MARGINAL")
+        v = v or verdict_for(s, r["dq"])
         hit += look(v) == look(r["verdict"])
     return round(100 * hit / max(len(rows), 1))
 
@@ -1154,6 +1211,17 @@ def recalibrate_open(c):
     return moved
 
 
+def rescore(c):
+    """After a profile change: clears the quick-score facts and scores of jobs nobody has acted on (not applied, no CV
+    run, not closed), so the model judges them again under the current profile. Returns how many were reset."""
+    n = c.execute("update jobs set pre_score=null, pre_verdict=null, pre_reasons=null, pre_facts=null, "
+                  "co_status=case when co_status='queued' then null else co_status end "
+                  "where pre_verdict is not null and applied_at is null and go_status is null and closed_at is null").rowcount
+    c.execute("update jobs set pay=null where pay='{}'")  # ads read before the Indian pay parser are read again
+    meta(c, "calib", {**(meta(c, "calib") or {}), "live": None})  # fitted to the old profile's scores
+    return n
+
+
 def calibrate_once(c):
     if datetime.now().hour >= 3 and (meta(c, "calib") or {}).get("day") != datetime.now().strftime("%Y-%m-%d"):
         out = calibrate(c)
@@ -1162,8 +1230,25 @@ def calibrate_once(c):
     return "0"
 
 
-ROLE = {"data_analyst": "data analyst", "data_scientist": "data scientist", "ml_engineer": "machine learning engineer",
-        "analytics_engineer": "analytics engineer", "other_data_or_ai": "data or AI", "not_data": "non-data"}
+def role_label(archetype_id):
+    """The profile's name for a role type ("data analyst"), or None if the profile doesn't know it."""
+    kind = scoring_profile.archetype(scoring_profile.active(), archetype_id)
+    return kind["label"] if kind else None
+
+
+def fail_reasons(row):
+    """The disqualifiers and notes of a failed job, worked out again under the current profile."""
+    if not row["pre_facts"]:  # failed by a title rule before the model ran
+        return [x.strip() for x in (row["pre_reasons"] or "").split(";") if x.strip()]
+    try:
+        p = score_parts(row, json.loads(row["pre_facts"]))
+    except (ValueError, KeyError, TypeError):  # read under another profile: rescore judges it again
+        return []
+    return p["dq"] + p["notes"]
+
+
+OTHER_PROFILE = ("These facts were read under another scoring profile. Run `python station.py rescore` to judge it "
+                 "again.")
 
 
 def pre_explain(job):
@@ -1171,43 +1256,71 @@ def pre_explain(job):
     if not job["pre_verdict"]:
         return None
     if not job["pre_facts"]:
-        word = (SENIOR.search(job["title"] or "") or [""])[0]
-        return (f"The title contains \"{word}\". career-ops' first screening step skips senior roles, so the server "
-                f"marked it a fail without running the model. Score {job['pre_score']:.1f}/5.")
-    f = json.loads(job["pre_facts"])
-    p = score_parts(job, f)
-    fit = ("one of your four target role types" if p["arch"] == 4.5 else
-           "a related data or AI role, not one of your four targets" if p["arch"] == 3.0 else "outside data and ML")
-    out = [f"The local model read this as a {ROLE[f['archetype']]} role, {fit}: {p['arch']:g}/5 for role fit, "
-           f"which counts for 35%."]
-    l = (job["location"] or "").lower()
-    where = ("fully remote in the UK" if p["country"] == "United Kingdom" and f["fully_remote"] else
-             "near home" if p["country"] == "United Kingdom" and any(k in l for k in home_cities()) else
-             "elsewhere in the UK, so a move or commute" if p["country"] == "United Kingdom" else
-             f"in {p['country']}, an English-speaking relocation option" if p["country"] in ("Ireland", "Netherlands") else
-             "in Germany, a relocation option" if p["country"] == "Germany" else
-             f"in {p['country']}, outside your target countries")
-    out.append(f"It is {where}: {p['loc']:g}/5 for location (25%)" + (", minus 0.75 for heavy travel." if f["high_travel"] else "."))
-    if p["salary"] and f["currency"] in ("GBP", "EUR"):
-        sym = "£" if f["currency"] == "GBP" else "€"
-        out.append(f"The ad states {sym}{p['salary']:,} a year, scored {p['comp']:g}/5 for pay (25%).")
-    else:
-        out.append("The ad gives no salary the model could use, so pay counts as a neutral 3.5/5 (25%).")
+        return title_explain(job)
+    try:
+        return facts_explain(job, json.loads(job["pre_facts"]))
+    except (KeyError, TypeError):
+        return OTHER_PROFILE
+
+
+def title_explain(job):
+    reason = job["pre_reasons"] or "title rule"
+    kind = re.sub(r"\s*title$", "", reason)
+    return (f"The title contains \"{title_disqualifier(job) or ''}\", which the scoring profile treats as a {reason}, "
+            f"so the server marked it a fail without running the model: its title rules skip {kind} roles. "
+            f"Score {job['pre_score']:.1f}/5.")
+
+
+def facts_explain(job, f):
+    prof, p = scoring_profile.active(), score_parts(job, f)
+    pct = {k: f"{v * 100:.0f}%" for k, v in prof["weights"].items()}
     tools = missing_tools(f)
-    out.append(f"It rated your CV against the ad's must-haves at {f['cv_match']}/5 (15%)"
-               + (f"; tools you don't list: {', '.join(tools)}." if tools else "."))
-    if p["dq"]:
-        out.append(f"It found a hard disqualifier ({'; '.join(p['dq'])}), which career-ops treats as an instant fail, "
-                   f"so the score is capped at 2.5.")
-    else:
-        out.append(f"No hard disqualifiers: it found no ban on sponsorship, no Dutch or German requirement and no "
-                   "clearance, and " + (f"it asks for {f['years_required']} year{'s' if f['years_required'] != 1 else ''} of experience."
-                                 if f["years_required"] else "it states no minimum experience."))
+    out = [role_sentence(prof, f, p, pct["role"]),
+           f"It is {location_rule(job, f)['says'].format(country=p['country'])}: {p['loc']:g}/5 for location "
+           f"({pct['location']})" + (f", minus {TRAVEL_PENALTY:g} for heavy travel." if f["high_travel"] else "."),
+           pay_sentence(f, p, pct["pay"]),
+           f"It rated your CV against the ad's must-haves at {f['cv_match']}/5 ({pct['cv']})"
+           + (f"; tools you don't list: {', '.join(tools)}." if tools else ".")]
+    if p["flags"]:
+        out.append(f"Worth checking: {'; '.join(p['flags'])}.")
+    out.append(checks_sentence(prof, job, f, p))
     meaning = {"PASS": "a pass, so it went to career-ops for a proper score",
                "MARGINAL": "borderline, so it still went to career-ops",
                "FAIL": "a fail, so it was not sent to career-ops"}[p["verdict"]]
     out.append(f"Together that makes {p['score']:.1f}/5: {meaning}.")
     return " ".join(out)
+
+
+def role_sentence(prof, f, p, pct):
+    kind = scoring_profile.archetype(prof, f["archetype"])
+    fit = (kind["disqualify"] if kind.get("disqualify") else
+           "one of your target role types" if p["arch"] >= max(a["score"] for a in prof["archetypes"]) else
+           "a related role, not one of your targets")
+    return f"The local model read this as a {kind['label']} role, {fit}: {p['arch']:g}/5 for role fit, which counts for {pct}."
+
+
+def pay_sentence(f, p, pct):
+    sym = SYM.get(f["currency"], f"{f['currency']} ")
+    top = f.get("salary_max") or 0
+    stated = f"{sym}{p['salary']:,}" + (f" to {sym}{top:,}" if top > p["salary"] else "") + " a year"
+    if p["pay_currency"]:
+        return f"The ad states {stated}, scored {p['comp']:g}/5 for pay ({pct})."
+    if p["salary"]:
+        return f"The ad states {stated}, but no pay rule covers it here, so pay counts as a neutral {p['comp']:g}/5 ({pct})."
+    return f"The ad gives no salary the model could use, so pay counts as a neutral {p['comp']:g}/5 ({pct})."
+
+
+def checks_sentence(prof, job, f, p):
+    if p["dq"]:
+        return (f"It found a hard disqualifier ({'; '.join(p['dq'])}), which career-ops treats as an instant fail, "
+                f"so the score is capped at {DQ_CAP:g}.")
+    n = f["years_required"]
+    years = f"it asks for {n} year{'s' if n != 1 else ''} of experience." if n else "it states no minimum experience."
+    looked = [x["disqualify"] for x in prof["flags"] or [] if x.get("disqualify")]
+    passes = (f" {job['company']} is on your always-pass list, so the score is at least {ALWAYS_PASS_MIN:g}."
+              if always_pass(job) else "")
+    return ("No hard disqualifiers" + (f" (it checked for: {', '.join(looked)})" if looked else "") + ", and " + years
+            + passes)
 
 
 def pre_evaluate(c, budget=1500):  # 25 min: fits inside the 30-minute cron with the fetch step
@@ -1220,20 +1333,18 @@ def pre_evaluate(c, budget=1500):  # 25 min: fits inside the 30-minute cron with
     for job in rows:
         if time.time() - start > budget:
             break
-        if SENIOR.search(job["title"] or ""):  # step 1 of the pre-screen: no model needed
-            c.execute("update jobs set pre_score=?, pre_verdict='FAIL', pre_reasons='senior title' where id=?",
-                      (2.0, job["id"]))
+        if title_disqualifier(job):  # step 1 of the pre-screen: no model needed
+            c.execute("update jobs set pre_score=?, pre_verdict='FAIL', pre_reasons=? where id=?",
+                      (2.0, scoring_profile.active()["title_disqualifiers"]["reason"], job["id"]))
             n += 1
             continue
         f = llm_facts(job, c)
         if f is None:
             break  # model down: the rest wait for the next run
-        f["missing_tools"] = [t for t in f.get("missing_tools") or [] if in_text(t, job["jd"] or "")]
-        pay = job_pay(c, job)
-        if pay:
-            f.update(salary_per_year=int(pay.get("lo") or pay["hi"]), currency=pay["cur"])
-        elif not numbers_grounded(str(f.get("salary_per_year") or ""), job["jd"] or ""):
-            f.update(salary_per_year=0, currency="none")
+        for key in ("missing_tools", "primary_stack"):  # only what the ad really names
+            if key in f:
+                f[key] = [t for t in f[key] or [] if in_text(t, job["jd"] or "")]
+        f.update(fact_pay(c, job, f))
         score, verdict, reasons = calibrated(c, job, f)
         c.execute("update jobs set pre_score=?, pre_verdict=?, pre_reasons=?, pre_facts=?, "
                   "co_status=coalesce(co_status, ?) where id=?",
@@ -1384,11 +1495,28 @@ def stated_pay(jd, cur="GBP"):
     return best[1] if best else inr_pay(text, cur) or labelled_pay(text, cur)
 
 
+def local_currency(j):
+    """The currency of the job's country, for pay written without one; GBP if unknown."""
+    return ADZUNA_CC.get(country(j["location"] if "location" in j.keys() else ""), (None, "GBP"))[1]
+
+
+def fact_pay(c, job, f):
+    """The pay facts, read by code: the ad's own pay, else the model's pay_text if its numbers are in the ad."""
+    pay = job_pay(c, job)
+    said = f.get("pay_text") or ""
+    if not pay and said and numbers_grounded(said, job["jd"] or ""):
+        pay = stated_pay(said, local_currency(job))
+    if not pay:
+        return {"salary_per_year": 0, "salary_max": 0, "currency": "none"}
+    return {"salary_per_year": int(pay.get("lo") or pay["hi"]), "salary_max": int(pay.get("hi") or pay["lo"]),
+            "currency": pay["cur"]}
+
+
 def job_pay(c, j):
     """stated_pay, worked out once per job and kept in jobs.pay ("{}" = the ad states none)."""
     if j["pay"] is not None:
         return json.loads(j["pay"]) or None
-    p = stated_pay(j["jd"], ADZUNA_CC.get(country(j["location"] if "location" in j.keys() else ""), (None, "GBP"))[1])
+    p = stated_pay(j["jd"], local_currency(j))
     c.execute("update jobs set pay=? where id=?", (json.dumps(p or {}), j["id"]))
     return p
 
@@ -1547,14 +1675,14 @@ def adzuna_store(c, key, r, cc, cur, place):
 def company_pay(c, j, growth=0):
     """What this employer has stated for data roles at the same level in the same country, in today's money."""
     co, lv, ctry = core_name(j["company"]), level(j), country(j["location"] or "")
-    out = []
+    prof, out = scoring_profile.active(), []
     rows = c.execute("select title, company, location, pay, seen_at, pre_facts, seniority from jobs where pay is not null and pay!='{}' "
                      "and id!=?", (j["id"],)).fetchall()
     for r in rows:
         g = json.loads(r["pre_facts"] or "{}")
         p = json.loads(r["pay"])
         if core_name(r["company"]) == co and country(r["location"] or "") == ctry and level(r) == lv and \
-                g.get("archetype") != "not_data" and salary_like(p):
+                not (scoring_profile.archetype(prof, g.get("archetype")) or {}).get("disqualify") and salary_like(p):
             out.append({"title": r["title"], "mid": round(aged(pay_mid(p), r["seen_at"], growth)), "cur": p["cur"]})
     if not out:
         return {}
@@ -1595,7 +1723,7 @@ def trend_store(c, key, r, place):
 
 def level_what(j):
     """The Adzuna search words: the role, prefixed by level ("graduate data scientist", "senior data analyst")."""
-    what = ROLE.get(json.loads(j["pre_facts"] or "{}").get("archetype")) or re.sub(r"\(.*?\)|[-|,].*", "", j["title"] or "").strip()
+    what = role_label(json.loads(j["pre_facts"] or "{}").get("archetype")) or re.sub(r"\(.*?\)|[-|,].*", "", j["title"] or "").strip()
     if level(j) == "entry":
         return ("graduate " if re.search(r"\b(graduate|grad|new grad|early[- ]careers?)\b", j["title"] or "", re.I) else "junior ") + what
     return ("senior " + what) if level(j) == "senior" else what
@@ -1667,7 +1795,8 @@ def estimate_salary(c, j):
     """Gemma judges where the candidate sits (a position); code turns the evidence into a tight range (about 8% wide).
     Order of trust: the ad's own pay, then this employer's other ads, then Adzuna and ads seen here (aged by the trend)."""
     f = json.loads(j["pre_facts"] or "{}")
-    t = adzuna_trend(c, j, ROLE.get(f.get("archetype")) or "data analyst")  # the trend of the role as a whole
+    # the trend of the role as a whole; the profile's first role type when the facts name none it knows
+    t = adzuna_trend(c, j, role_label(f.get("archetype")) or scoring_profile.active()["archetypes"][0]["label"])
     g = t.get("growth", 0)
     pay, m, co = job_pay(c, j), pay_market(c, j, g), company_pay(c, j, g)
     try:
@@ -2823,9 +2952,8 @@ def trends_section(c, f=None):
               ("career-ops pass", sum(r["co_verdict"] == "PASS" for r in rows)),
               ("CV + cover letter", sum(r["go_status"] == "done" for r in rows))]
     facts = [json.loads(r["pre_facts"]) for r in rows if r["pre_facts"]]
-    arche = Counter(ROLE[f["archetype"]] for f in facts if f.get("archetype") in ROLE)
-    why = Counter(x.strip() for r in rows if r["pre_verdict"] == "FAIL" for x in (r["pre_reasons"] or "").split(";")
-                  if any(k in x for k in ("senior", "years", "sponsor", "Dutch", "clearance", "not a data", "permit", "salary")))
+    arche = Counter(filter(None, (role_label(f.get("archetype")) for f in facts)))
+    why = Counter(x for r in rows if r["pre_verdict"] == "FAIL" for x in fail_reasons(r))
     bins = Counter(min(4.5, int((final_score(r) or 0) * 2) / 2) for r in rows if final_score(r) is not None)
     tools = Counter(t for f in facts for t in missing_tools(f))
     card = lambda title, body: f"<div class=card><h3>{title}</h3>{body}</div>"
@@ -3605,6 +3733,11 @@ BAR_JS = """<script>setInterval(async()=>{try{const r=await fetch('/api/bar');if
 def main():
     load_env()
     cmd = sys.argv[1] if len(sys.argv) > 1 else "serve"
+    if cmd in ("serve", "collect", "rescore"):
+        try:
+            scoring_profile.active()  # a broken profile stops here with its fix, not halfway through a run
+        except ValueError as e:
+            sys.exit(str(e))
     if cmd == "serve":
         serve()
     elif cmd == "collect":
@@ -3623,6 +3756,9 @@ def main():
     elif cmd == "digest":
         with db() as c:
             send_digest(c)
+    elif cmd == "rescore":
+        with db() as c:
+            print(f"reset {rescore(c)} jobs; they are judged again with {scoring_profile.path()} as the model gets to them")
     elif cmd == "gmail-login":
         try:
             print(f"signed in as {mail_source.login(google_client_file(), GMAIL_TOKENS)}")

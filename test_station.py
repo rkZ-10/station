@@ -9,6 +9,7 @@ from datetime import datetime
 tmp = tempfile.mkdtemp()
 station.DB, station.LOGOS, station.FILES = os.path.join(tmp, "t.db"), os.path.join(tmp, "logos"), os.path.join(tmp, "files")
 os.environ["HOME_CITIES"] = "Leeds"  # the commutable cities, normally from .env
+os.environ.pop("PROFILE", None)  # the default scoring profile unless a test picks another
 c = station.db()
 
 # --- notifications: SmsForwarder's packed body, direction marks, one-time codes never stored
@@ -1231,6 +1232,288 @@ for path in ("/jobs", "/jobs?sort=score", "/job/1"):
               for u, h in ((f"http://127.0.0.1:{pub.server_port}", {"Cf-Access-Jwt-Assertion": good}), (base2, {}))]
     assert bodies[0] == bodies[1], path
 pub.shutdown(); pub.server_close(); prv.shutdown(); prv.server_close()
+# --- scoring profiles: loading
+import scoring_profile
+DEFAULT = json.load(open(scoring_profile.DEFAULT_PATH, encoding="utf-8"))
+_n = [0]
+def profile_file(prof, folder=tmp):
+    """Write a profile to a fresh file and return its path (a new name each time, so no cached copy is reused)."""
+    _n[0] += 1
+    p = os.path.join(folder, f"profile-{_n[0]}.json")
+    with open(p, "w", encoding="utf-8") as fh:
+        json.dump(prof, fh)
+    return p
+def use_profile(prof):
+    os.environ["PROFILE"] = profile_file(prof)
+assert scoring_profile.path() == scoring_profile.DEFAULT_PATH and scoring_profile.active() == DEFAULT  # no PROFILE: the default
+use_profile({"max_years": 2})
+assert scoring_profile.active()["max_years"] == 2 and scoring_profile.active()["flags"] == DEFAULT["flags"]  # the rest inherited
+assert station.score_job(job("Data Analyst", "London, United Kingdom"), {**F, "years_required": 3})[1] == "FAIL"
+p = os.environ["PROFILE"]
+with open(p, "w", encoding="utf-8") as fh:
+    json.dump({"max_years": 9}, fh)
+os.utime(p, (time.time() + 5, time.time() + 5))
+assert scoring_profile.active()["max_years"] == 9  # an edited file is read again
+rel = os.path.join(station.HOME, "profiles", "test-relative.local.json")  # PROFILE relative to the repo folder
+try:
+    with open(rel, "w", encoding="utf-8") as fh:
+        json.dump({"max_years": 7}, fh)
+    os.environ["PROFILE"] = "profiles/test-relative.local.json"
+    here = os.getcwd()
+    os.chdir(tmp)  # relative to the repo folder, not to wherever Station was started from
+    assert scoring_profile.active()["max_years"] == 7
+finally:
+    os.chdir(here)
+    os.remove(rel)
+def profile_error(prof=None, path=None):
+    os.environ["PROFILE"] = path or profile_file(prof)
+    try:
+        scoring_profile.active()
+    except ValueError as e:
+        msg = str(e)
+        assert os.environ["PROFILE"] in msg and "leave PROFILE empty" in msg, msg
+        return msg
+    raise AssertionError(f"no error for {prof or path}")
+assert '"max_yeers"' in profile_error({"max_yeers": 3})  # a misspelt key is an error, not silently the default
+assert '"max_years"' in profile_error({"max_years": "four"})
+assert '"weights"' in profile_error({"weights": [0.35]})
+assert '"weights.cv"' in profile_error({"weights": {"role": 0.5, "pay": 0.25, "location": 0.25}})
+assert '"flags[0]"' in profile_error({"flags": [{"field": "x", "ask": "y", "disqualify": "a", "flag": "b"}]})  # not both
+assert '"stacks[0]"' in profile_error({"stacks": [{"names": ["Go"]}]})  # nor neither
+assert '"locations[0].citys"' in profile_error({"locations": [{"citys": ["x"], "score": 1, "says": "x"}]})
+assert '"pay.rules[0].floor_on"' in profile_error({"pay": {"rules": [{"currency": "GBP", "floor_on": "top", "bands": []}]}})
+assert '"pay.rules[0].bands[0].score"' in profile_error({"pay": {"rules": [{"currency": "GBP", "bands": [{"from": 0}]}]}})
+assert '"archetypes"' in profile_error({"archetypes": []})  # the model must have role types to choose from
+assert "PROFILE" in profile_error(path=os.path.join(tmp, "missing.json")) and "exist" in profile_error(path=os.path.join(tmp, "missing.json"))
+open(os.path.join(tmp, "broken.json"), "w").write("{not json")
+assert "JSON" in profile_error(path=os.path.join(tmp, "broken.json"))
+# null or [] turns a rule off
+use_profile({"title_disqualifiers": None, "flags": [], "max_years": None, "ad_language": None})
+s, v, why = station.score_job(job("Senior Data Analyst", "Berlin, Germany", "Wir suchen und die der mit für " * 30),
+                              {**F, "no_sponsorship": True, "years_required": 20})
+assert v == "PASS" and why.startswith("data analyst; Germany"), (s, v, why)
+for off in ([], None):
+    use_profile({"wanted_titles": off})
+    assert station.wanted_title("Bid Writer")
+use_profile({"pay": {"neutral": 0, "rules": []}})  # zero means the default neutral, 3.5
+assert station.score_parts(job("Data Analyst", "London, United Kingdom"), F)["comp"] == 3.5
+use_profile({"locations": []})  # no location rules: every place is neutral
+assert station.score_parts(job("Data Analyst", "Lima, Peru"), F)["loc"] == 3.5
+os.environ.pop("PROFILE")
+# the default profile keeps today's finer rules
+lon = job("Data Analyst", "London, United Kingdom")
+assert station.score_parts(lon, {**F, "years_required": 4})["dq"] == [] and station.score_parts(lon, {**F, "years_required": 5})["dq"] == ["asks 5+ years"]
+assert station.score_parts(lon, {**F, "fully_remote": True})["loc"] == 5.0 == station.score_parts(lon, {**F, "work_mode": "remote"})["loc"]
+assert station.score_parts(lon, F)["loc"] == 3.25 and station.score_parts(job("Data Analyst", "Leeds, United Kingdom"), F)["loc"] == 4.75
+p = station.score_parts(lon, {**F, "salary_per_year": 25000, "currency": "GBP"})
+assert (p["comp"], p["notes"], p["score"]) == (2.0, ["salary £25,000 under £30k"], round(0.35 * 4.5 + 0.25 * 2 + 0.25 * 3.25 + 0.15 * 4 - 0.5, 2)), p
+assert station.score_parts(job("Data Analyst", "Madrid, Spain"), {**F, "salary_per_year": 20000, "currency": "EUR"})["comp"] == 3.5  # no permit floor there
+assert station.score_job(job("Data Analyst", "Berlin, Germany", "Wir suchen und die der mit für " * 30),
+                         {**F, "needs_dutch_or_german": True})[2].count("needs Dutch/German") == 1  # flag and ad check: one reason
+explain = lambda j, f, v="PASS": station.pre_explain({**j, "company": j.get("company", "Co"), "pre_verdict": v, "pre_score": 4.0,
+                                                      "pre_facts": json.dumps(f)})
+dx = explain(job("Data Analyst", "Madrid, Spain"), {**F, "salary_per_year": 30000, "currency": "EUR"})
+assert "but no pay rule covers it here" in dx and "it checked for: no sponsorship, needs Dutch/German, security clearance" in dx, dx
+for i, arch in enumerate(("data_analyst", "not_data")):  # an employer's pay for roles the profile rejects doesn't count
+    c.execute("insert or replace into jobs(id, url, alert, seen_at, title, company, location, jd, pay, pre_facts) values(?,?,?,?,?,?,?,?,?,?)",
+              (f"cp{i}", "u", "a", station.now(), "Data Analyst", "Paycheck Co", "London, United Kingdom", "x",
+               json.dumps({"lo": 50000, "hi": 52000, "cur": "GBP", "per": "year"}), json.dumps({"archetype": arch})))
+assert station.company_pay(c, {"id": "cpX", "company": "Paycheck Co", "location": "London, United Kingdom", "title": "Data Analyst",
+                               "seniority": ""})["n"] == 1
+c.execute("delete from jobs where id like 'cp%'")
+low_pay = {"pre_reasons": "", "pre_facts": json.dumps({**F, "salary_per_year": 25000, "currency": "GBP"}), "company": "Co", **lon}
+assert station.fail_reasons(low_pay) == ["salary £25,000 under £30k"]  # the fail chart counts notes as well as disqualifiers
+
+# --- scoring profiles: wanted titles
+# Today's ROLE_TITLE on these titles, copied before the constant was removed; the default profile must agree.
+ROLE_TITLE_SAID = {"Data Scientist": True, "Senior Data Analyst": True, "Analytics Engineer": True,
+    "Machine Learning Engineer": True, "ML Ops Engineer": True, "AI Engineer": True, "AI Scientist": True,
+    "Applied Scientist": True, "Research Scientist": True, "Business Intelligence Developer": True, "BI Analyst": True,
+    "Insights Analyst": True, "Insight Analyst": True, "Quantitative Analyst": True, "Quantitative Researcher": True,
+    "Decision Scientist": True, "Data Engineer": True, "Backend Engineer": False, "Software Engineer": False,
+    "Sales Executive": False, "HTML Developer": False, "Mail Clerk": False, "Product Analyst": False,
+    "Big data engineer": True, "Metadata Engineer": False, "AIML Engineer": False, "Head of Analytics": True,
+    "Bid Writer": False, "Data Entry Clerk": False, "Staff Data Scientist (ML)": True, "Chief Data Officer": False,
+    "XML Developer": False}
+assert {t: station.wanted_title(t) for t in ROLE_TITLE_SAID} == ROLE_TITLE_SAID
+
+# --- scoring profiles: example backend profile (made-up companies; senior backend roles in two cities, or Germany
+# with sponsorship)
+EXAMPLE = {
+    "about": "Example: senior backend roles, hybrid in two cities, or Germany with visa sponsorship.",
+    "wanted_titles": [r"\b(backend|back-end|platform|software) (engineer|developer)", r"\bsde\b"],
+    "archetypes": [
+        {"id": "backend", "label": "backend engineer", "score": 4.5},
+        {"id": "platform", "label": "platform engineer", "hint": "incl. infrastructure", "score": 4.5},
+        {"id": "other_software", "label": "software engineer", "hint": "other software engineering", "score": 3.0},
+        {"id": "not_engineering", "label": "non-engineering", "score": 1.0, "disqualify": "not an engineering role"}],
+    "title_disqualifiers": {"patterns": [r"\b(engineering manager|director|head of|vp)\b"], "reason": "manager title"},
+    "max_years": 12,
+    "locations": [
+        {"country": "United Kingdom", "mode": "remote", "score": 5.0, "says": "remote in the UK"},
+        {"cities": ["Manchester", "Edinburgh"], "mode": "hybrid", "score": 5.0, "says": "hybrid in a target city"},
+        {"cities": ["Manchester", "Edinburgh"], "mode": "onsite", "score": 3.5, "says": "on-site in a target city",
+         "flag": "on-site"},
+        {"cities": ["Manchester", "Edinburgh"], "mode": "not stated", "score": 4.0, "says": "in a target city",
+         "flag": "work mode not stated"},
+        {"country": "United Kingdom", "score": 2.5, "says": "elsewhere in the UK", "flag": "another city"},
+        {"country": "Germany", "sponsored": True, "score": 4.0, "says": "in Germany, with visa sponsorship"},
+        {"score": 1.0, "says": "in {country}, without sponsorship or outside your target countries"}],
+    "pay": {"neutral": 3.5, "rules": [{"currency": "GBP", "floor": 60000, "floor_on": "highest",
+                                       "floor_reason": "pay tops out at £{salary_max:,}, under £{floor:,}",
+                                       "bands": [{"from": 0, "score": 3.5}, {"from": 60000, "score": 4.5}]}]},
+    "stacks": [{"names": ["Java", "Spring", "Spring Boot"], "disqualify": "Java/Spring stack"},
+               {"names": ["Go"], "flag": "Go as the main language"}],
+    "flags": [{"field": "manages_people", "ask": "true if the role manages a team of people", "flag": "manages people"},
+              {"field": "needs_shipped_app", "ask": "true if a shipped App Store or Play Store app is required",
+               "disqualify": "needs a shipped mobile app"}],
+    "ad_language": None,
+    "always_pass": ["Northwind Traders"]}
+use_profile(EXAMPLE)
+assert scoring_profile.active()["weights"] == DEFAULT["weights"]  # not set: the default's
+EF = {**F, "archetype": "backend", "years_required": 6, "work_mode": "hybrid", "manages_people": False,
+      "needs_shipped_app": False, "primary_stack": ["Python"], "sponsors_visa": False, "pay_text": ""}
+MAN = "Manchester, England, United Kingdom"
+ejob = lambda title, loc=MAN, company="Contoso": {"title": title, "location": loc, "jd": "English text", "company": company}
+s, v, why = station.score_job(ejob("Senior Backend Engineer"), EF)
+assert (s, v) == (4.3, "PASS") and why == "backend; United Kingdom; CV match 4/5", (s, v, why)
+s, v, why = station.score_job(ejob("Senior Backend Engineer"), {**EF, "work_mode": "onsite"})
+assert v == "PASS" and why.startswith("on-site; backend"), (s, v, why)
+p = station.score_parts(ejob("Backend Engineer", "Edinburgh, Scotland, United Kingdom"), {**EF, "work_mode": "not stated"})
+assert p["loc"] == 4.0 and p["flags"] == ["work mode not stated"] and p["verdict"] == "PASS", p
+s, v, why = station.score_job(ejob("Engineering Manager, Payments"), EF)
+assert v == "FAIL" and s <= 2.5 and why.startswith("manager title;"), (s, v, why)
+s, v, why = station.score_job(ejob("Senior Backend Engineer"), {**EF, "primary_stack": ["spring boot", "Kotlin"]})
+assert v == "FAIL" and s <= 2.5 and why.startswith("Java/Spring stack;"), (s, v, why)
+s, v, why = station.score_job(ejob("Senior Backend Engineer"), {**EF, "primary_stack": ["Go"], "manages_people": True})
+assert v == "PASS" and why.startswith("manages people; Go as the main language;"), why  # flags never cost points
+assert station.score_job(ejob("Senior Backend Engineer"), {**EF, "needs_shipped_app": True})[1] == "FAIL"
+assert station.score_job(ejob("Senior Backend Engineer"), {**EF, "archetype": "not_engineering"})[2].startswith("not an engineering role")
+assert station.score_job(ejob("Senior Backend Engineer"), {**EF, "years_required": 13})[2].startswith("asks 13+ years")
+BER = "Berlin, Germany"
+assert station.score_parts(ejob("Backend Engineer", BER), {**EF, "sponsors_visa": True})["loc"] == 4.0
+assert station.score_parts(ejob("Backend Engineer", BER), EF)["loc"] == 1.0
+assert station.score_parts(ejob("Backend Engineer", "London, United Kingdom"), EF)["flags"] == ["another city"]
+# pay: a floor on the top of the range, bands from the bottom, in any currency
+pay = lambda lo, hi: station.score_parts(ejob("Backend Engineer"), {**EF, "salary_per_year": lo, "salary_max": hi,
+                                                                     "currency": "GBP" if lo else "none"})
+p = pay(40000, 55000)
+assert p["dq"] == ["pay tops out at £55,000, under £60,000"] and p["verdict"] == "FAIL", p
+assert (pay(50000, 70000)["comp"], pay(50000, 70000)["dq"]) == (3.5, [])  # the range crosses the floor
+assert (pay(60000, 80000)["comp"], pay(60000, 80000)["dq"]) == (4.5, [])  # starts at the floor
+assert (pay(0, 0)["comp"], pay(0, 0)["pay_currency"]) == (3.5, None)  # no stated pay: neutral
+assert pay(55000, 55000)["dq"] and pay(65000, 65000)["comp"] == 4.5  # a single figure is both ends
+assert pay(70000, 70000)["comp"] == 4.5 and not pay(70000, 70000)["dq"]  # "up to £70,000": both ends are 70,000
+assert station.score_parts(ejob("Backend Engineer"), {**EF, "salary_per_year": 40000, "currency": "GBP"})["dq"]  # no salary_max yet
+lowest = {**EXAMPLE, "pay": {"rules": [{**EXAMPLE["pay"]["rules"][0], "floor_on": "lowest"}]}}
+use_profile(lowest)
+assert pay(50000, 70000)["dq"] and not pay(60000, 70000)["dq"]  # floor_on "lowest" checks the bottom
+use_profile(EXAMPLE)
+# always pass: no years, pay floor or location drag, but titles, stacks and other disqualifiers still count
+NW = lambda title="Senior Backend Engineer": ejob(title, "Lyon, France", "Northwind Traders Ltd")
+low = {**EF, "years_required": 15, "salary_per_year": 30000, "salary_max": 40000, "currency": "GBP"}
+p = station.score_parts(NW(), low)
+assert p["dq"] == [] and p["verdict"] == "PASS" and p["score"] == 3.5 and p["loc"] == 1.0, p
+assert station.score_parts(ejob("Senior Backend Engineer", "Lyon, France"), low)["verdict"] == "FAIL"  # not on the list
+assert station.score_parts(NW("Engineering Manager"), low)["verdict"] == "FAIL"
+p = station.score_parts(NW(), {**low, "primary_stack": ["Java"]})
+assert p["dq"] == ["Java/Spring stack"] and p["score"] <= 2.5, p
+assert station.score_parts(NW(), {**low, "needs_shipped_app": True})["verdict"] == "FAIL"
+assert station.score_parts(NW(), {**EF, "cv_match": 5, "salary_per_year": 70000, "salary_max": 90000,
+                                  "currency": "GBP"})["score"] > 3.5  # a better score is kept, not lowered to 3.5
+
+# --- scoring profiles: facts
+names = lambda prof: set(scoring_profile.facts_schema(prof)["properties"])
+assert names(DEFAULT) == {"archetype", "years_required", "no_sponsorship", "needs_dutch_or_german", "security_clearance",
+                          "work_mode", "high_travel", "pay_text", "cv_match", "missing_tools"}
+EXP = scoring_profile.active()
+assert names(EXP) == {"archetype", "years_required", "manages_people", "needs_shipped_app", "work_mode", "high_travel",
+                      "pay_text", "primary_stack", "sponsors_visa", "cv_match", "missing_tools"}
+assert set(scoring_profile.facts_schema(EXP)["required"]) == names(EXP)
+assert scoring_profile.facts_schema(EXP)["properties"]["archetype"]["enum"] == ["backend", "platform", "other_software", "not_engineering"]
+for prof in (DEFAULT, EXP):
+    text = scoring_profile.facts_prompt(prof)
+    assert len(text.split("{candidate}")[0]) + len(text.split("{candidate}")[1]) <= 2400, len(text)
+    assert all(a["id"] in text for a in prof["archetypes"]) and all(fl["ask"] in text.replace("\n  ", " ") for fl in prof["flags"])
+assert "primary_stack" not in scoring_profile.facts_prompt(DEFAULT) and "sponsors_visa" not in scoring_profile.facts_prompt(DEFAULT)
+assert "Dutch" not in scoring_profile.facts_prompt(EXP) and "German" not in scoring_profile.facts_prompt(EXP)
+assert "incl. infrastructure" in scoring_profile.facts_prompt(EXP)
+
+# --- scoring profiles: the example profile through the model run, the page and the charts
+EX_ASKED, EX_ANS = [], {"Senior Backend Engineer": EF, "Backend Engineer": {**EF, "pay_text": "£75,000"},
+                        "Platform Engineer": {**EF, "archetype": "platform", "pay_text": "£95,000", "primary_stack": ["Java"]},
+                        "Mystery Role": {**F}}
+class ExampleModel(BaseHTTPRequestHandler):
+    def do_POST(self):
+        body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+        title = body["messages"][1]["content"].split("\n")[0][7:]
+        EX_ASKED.append((title, body))
+        out = {"choices": [{"message": {"content": json.dumps(EX_ANS.get(title, {**EF, "archetype": "other_software"}))}}]}
+        self.send_response(200); self.end_headers(); self.wfile.write(json.dumps(out).encode())
+    def log_message(self, *a): pass
+exm, llm_before = ThreadingHTTPServer(("127.0.0.1", 0), ExampleModel), os.environ.get("LLM_URL")
+threading.Thread(target=exm.serve_forever, daemon=True).start()
+os.environ["LLM_URL"] = f"http://127.0.0.1:{exm.server_port}/v1/chat/completions"
+EXJOBS = (("ex1", "Senior Backend Engineer", "Contoso", "We build APIs. Up to £50,000 a year."),
+          ("ex2", "Engineering Manager", "Northwind Traders", "Lead the team."),
+          ("ex3", "Backend Engineer", "Contoso", "Relocation support and a salary of £75,000."),
+          ("ex4", "Platform Engineer", "Contoso", "Great team."))
+for jid, title, company, jd in EXJOBS:
+    c.execute("insert or replace into jobs(id, url, alert, seen_at, title, company, location, jd, fetched_at) "
+              "values(?,?,?,?,?,?,?,?,1)", (jid, "u", "a", station.now(), title, company, MAN, jd))
+station.pre_evaluate(c)
+ex = {r["id"]: r for r in c.execute("select * from jobs where id like 'ex%'")}
+assert "Engineering Manager" not in [t for t, _ in EX_ASKED]  # the title rule fails it without the model
+assert (ex["ex2"]["pre_verdict"], ex["ex2"]["pre_score"], ex["ex2"]["pre_reasons"]) == ("FAIL", 2.0, "manager title")
+asked = dict(EX_ASKED)["Senior Backend Engineer"]
+assert asked["max_tokens"] == 300 and "primary_stack" in asked["response_format"]["json_schema"]["schema"]["properties"]
+assert "not_engineering" in asked["messages"][0]["content"] and "{candidate}" not in asked["messages"][0]["content"]
+assert ex["ex1"]["pre_verdict"] == "FAIL" and "under £60,000" in ex["ex1"]["pre_reasons"]  # the ad's own "up to" pay
+f1 = json.loads(ex["ex1"]["pre_facts"])
+assert (f1["salary_per_year"], f1["salary_max"], f1["currency"]) == (50000, 50000, "GBP"), f1
+f3 = json.loads(ex["ex3"]["pre_facts"])  # the code skips a figure after "relocation"; the model's pay_text is in the ad
+assert (f3["salary_per_year"], f3["salary_max"], f3["currency"]) == (75000, 75000, "GBP") and ex["ex3"]["pre_verdict"] == "PASS", f3
+f4 = json.loads(ex["ex4"]["pre_facts"])  # the model's £95,000 isn't in the ad: not used
+assert (f4["salary_per_year"], f4["currency"]) == (0, "none"), f4
+assert f4["primary_stack"] == [] and ex["ex4"]["pre_verdict"] == "PASS"  # "Java" isn't in the ad: no stack disqualifier
+assert station.llm_facts({"title": "Mystery Role", "company": "x", "location": MAN, "seniority": "", "jd": ""}) is None  # not a profile type
+exm.shutdown(); exm.server_close()
+os.environ["LLM_URL"] = llm_before or ""
+d_ex = station.job_detail(c, "ex1") + station.job_detail(c, "ex2") + station.job_detail(c, "ex3")
+assert "data/ML" not in d_ex and "Dutch" not in d_ex and "backend engineer role, one of your target role types" in d_ex
+assert "manager roles" in d_ex and "under £60,000" in d_ex and "class=parts" in d_ex
+assert "The ad states £75,000 a year, scored 4.5/5 for pay (25%)." in d_ex
+assert "Worth checking: on-site." in explain(ejob("Backend Engineer"), {**EF, "work_mode": "onsite"})
+assert "a related role, not one of your targets" in explain(ejob("Backend Engineer"), {**EF, "archetype": "other_software"})
+assert "non-engineering role, not an engineering role" in explain(ejob("Backend Engineer"), {**EF, "archetype": "not_engineering"})
+assert "£50,000 to £70,000 a year" in explain(ejob("Backend Engineer"), {**EF, "salary_per_year": 50000, "salary_max": 70000, "currency": "GBP"})
+assert "Northwind Traders Ltd is on your always-pass list" in explain(NW(), low)
+class TrendAsked(Exception): pass
+def trend_for(c, j, what):
+    raise TrendAsked(what)
+with um.patch.object(station, "adzuna_trend", trend_for):
+    try:
+        station.estimate_salary(c, {"pre_facts": json.dumps({"archetype": "unknown"})})
+        raise AssertionError("the pay trend was never looked up")
+    except TrendAsked as e:
+        assert e.args[0] == "backend engineer"  # the profile's first role type when the facts name none it knows
+tr = station.trends_section(c)
+assert "data/ML" not in tr and "Dutch" not in tr and "backend engineer" in tr and "manager title" in tr
+assert "under £60,000" in tr  # the fail-reason chart is worked out under the profile in use
+# facts read under another profile say so instead of breaking the page
+c.execute("update jobs set pre_verdict='PASS', pre_score=4.0, pre_facts=? where id='ex4'", (json.dumps(F),))
+assert station.OTHER_PROFILE in station.job_detail(c, "ex4") and station.fail_reasons(c.execute("select * from jobs where id='ex4'").fetchone()) == []
+# board finds keep only the profile's titles
+c.execute("delete from jobs where id like 'ex%'")
+src = {"name": "ExampleBoard"}
+board = [{"id": f"exb{i}", "url": "u", "title": t, "company": "Contoso", "location": MAN, "posted_at": station.now(),
+          "seniority": "", "jd": "x"} for i, t in enumerate(("Senior Backend Engineer", "Data Analyst"))]
+assert station.store_found(c, src, board) == 1 and c.execute("select title from jobs where id='exb0'").fetchone()[0] == "Senior Backend Engineer"
+assert not c.execute("select 1 from jobs where id='exb1'").fetchone()
+os.environ.pop("PROFILE")
+assert station.role_label("backend") is None and station.role_label("data_analyst") == "data analyst"
+c.execute("delete from jobs where id like 'ex%'")
+
 # --- Indian pay
 for text, cur, want in (("25-40 Lacs PA", "INR", (2500000, 4000000)), ("₹ 30–45 LPA", "INR", (3000000, 4500000)),
                         ("INR 40,00,000", "INR", (4000000, None)), ("40L-60L", "INR", (4000000, 6000000)),
@@ -1254,6 +1537,49 @@ c.execute("update jobs set jd='No pay stated.' where id='inr1'")
 assert station.job_pay(c, c.execute("select * from jobs where id='inr1'").fetchone())["lo"] == 4000000  # cached per job
 c.execute("delete from jobs where id='inr1'")
 
+# --- rescore: jobs nobody has acted on are judged again under the current profile
+import contextlib, io as _io
+main_db = station.DB
+station.DB = os.path.join(tmp, "rescore.db")
+rc = station.db()
+JOBS = {"applied": {"applied_at": 1, "co_status": "scored"}, "cv": {"go_status": "requested", "co_status": "scored"},
+        "closed": {"closed_at": 1, "co_status": "queued"}, "queued": {"co_status": "queued"},
+        "scored": {"co_status": "scored", "co_score": 4.2, "co_verdict": "PASS"}, "unjudged": {"pre_verdict": None}}
+for jid, cols in JOBS.items():
+    rc.execute("insert into jobs(id, url, alert, seen_at, pre_score, pre_verdict, pre_reasons, pre_facts, pay) "
+               "values(?,?,?,?,?,?,?,?,?)", (jid, "u", "a", 1, 4.0, "PASS", "fits", json.dumps(F), "{}" if jid != "applied" else '{"lo": 1}'))
+    for k, v in cols.items():
+        rc.execute(f"update jobs set {k}=? where id=?", (v, jid))
+station.meta(rc, "calib", {"at": 5, "live": {"table": [], "cities": []}})
+pre = lambda jid: tuple(rc.execute("select pre_score, pre_verdict, pre_reasons, pre_facts from jobs where id=?", (jid,)).fetchone())
+assert station.rescore(rc) == 2
+assert pre("queued") == pre("scored") == (None, None, None, None)
+assert all(pre(j)[1] == "PASS" for j in ("applied", "cv", "closed"))  # applied, CV and closed jobs keep their verdict
+co = {r[0]: tuple(r[1:]) for r in rc.execute("select id, co_status, co_score, co_verdict from jobs")}
+assert co["queued"] == (None, None, None) and co["scored"] == ("scored", 4.2, "PASS") and co["closed"][0] == "queued"
+assert [r[0] for r in rc.execute("select id from jobs where pay='{}'")] == [] and rc.execute("select pay from jobs where id='applied'").fetchone()[0] == '{"lo": 1}'
+assert station.meta(rc, "calib") == {"at": 5, "live": None}
+out = _io.StringIO()
+with um.patch.object(station, "load_env", lambda: None), um.patch.object(station.sys, "argv", ["station.py", "rescore"]), \
+        contextlib.redirect_stdout(out):
+    station.main()
+assert out.getvalue() == f"reset 0 jobs; they are judged again with {scoring_profile.DEFAULT_PATH} as the model gets to them\n", out.getvalue()
+rc.execute("update jobs set pre_verdict='PASS', co_status='queued' where id='queued'")
+os.environ["PROFILE"] = os.path.join(tmp, "nope.json")
+def started(*a):
+    raise AssertionError("started with a missing profile")
+for cmd in ("rescore", "collect", "serve"):  # a broken profile stops at startup with its fix
+    with um.patch.object(station, "load_env", lambda: None), um.patch.object(station.sys, "argv", ["station.py", cmd]), \
+            um.patch.object(station, "serve", started), um.patch.object(station, "collect", started):
+        try:
+            station.main()
+            raise AssertionError(f"{cmd} didn't stop")
+        except SystemExit as e:
+            assert "nope.json" in str(e) and "leave PROFILE empty" in str(e), e
+assert pre("queued")[1] == "PASS"  # nothing was reset
+os.environ.pop("PROFILE")
+rc.close()
+station.DB = main_db
 # --- PC worker: career-ops' own pipeline, only this run's files, and no letter means not done
 os.environ.update(STATION_URL="http://x", WORKER_TOKEN="t0ken", CLAUDE_OFF="", CV_BUILDER="")
 import worker

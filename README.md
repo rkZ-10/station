@@ -72,8 +72,9 @@ A **morning brief** written by the local model arrives as a push notification at
    pre-evaluation sends you a push with the link.
 2. **Read.** It fetches the full posting and checks that the employer is still accepting applications.
 3. **Pre-evaluated.** The local model pulls out facts from the ad: role type, years asked for, visa sponsorship,
-   location, pay and required skills. Plain code then turns those facts into a 1–5 score, using career-ops'
-   screening rules. The model never sets the score itself.
+   location, pay and required skills. Plain code then turns those facts into a 1–5 score, using the rules in
+   your scoring profile (see [Make the scoring yours](#make-the-scoring-yours)). The model never sets the score
+   itself.
 4. **Scored.** Jobs that pass go to career-ops on your PC for a second, stronger opinion.
 5. **Priced.** Code reads any pay stated in the ad. Station then combines it with the same employer's other
    ads, Adzuna market data for the same level and place, and the pay trend. The model only picks where in that
@@ -273,8 +274,9 @@ letter. It runs on your PC through Claude Code.
    cd career-ops && npm install
    ```
 3. Follow career-ops' README to add your CV and profile. Two of its files matter to Station:
-   - `modes/_brief.md` (from `_brief.template.md`): the screening rules. Station's quick scores follow the same
-     rules.
+   - `modes/_brief.md` (from `_brief.template.md`): the screening rules career-ops scores with. Station's own
+     quick score doesn't read it: it uses a scoring profile (see [Make the scoring yours](#make-the-scoring-yours)),
+     so keep the two in step by hand.
    - `modes/_custom.md` (from `_custom.template.md`): your standing answers. CV runs are unattended, so
      career-ops reads these instead of asking you questions.
 4. On the PC, `.env` needs `STATION_URL` (the address of Station) and the same `WORKER_TOKEN` as the server.
@@ -406,10 +408,77 @@ The worker and notification routes aren't available there. List any extra pages 
 
 | To change | Where |
 |---|---|
-| Who jobs are judged for | `CANDIDATE`, `CANDIDATE_LEVEL` and `HOME_CITIES` in `.env`, plus career-ops' `modes/_brief.md` |
+| Who jobs are judged for | `CANDIDATE`, `CANDIDATE_LEVEL` and `HOME_CITIES` in `.env`; the quick score's rules in a scoring profile (`PROFILE`, below); career-ops' deep score in its `modes/_brief.md` |
 | Companies and searches watched | The *Job sources* card on the Jobs page. Paste a careers link from Greenhouse, Lever, Ashby, SmartRecruiters or Workday. The built-in examples are only a starting point. |
 | Countries and currencies | `COUNTRIES`, `CITY_COUNTRY` and `ADZUNA_CC` in `station.py` |
 | Skills shown as "on your CV" | `CV_SKILLS` |
+
+### Make the scoring yours
+
+The quick score follows a **scoring profile**, a JSON file of rules. With `PROFILE` empty, Station uses
+`profiles/uk-data-analyst.json`: the rules it ships with, for junior data roles in the UK, Ireland, the Netherlands
+and Germany. To judge jobs for someone else:
+
+1. Write the keys you want to change to `profiles/<name>.local.json`. Git ignores that name, and `profile.json`.
+   Each key you set replaces the default's value as a whole, so a profile that sets `flags` lists every flag it
+   wants. A key set to `null` or `[]` turns that rule off.
+2. Set `PROFILE=profiles/<name>.local.json` in `.env`. The path is absolute, or relative to the station folder.
+3. Restart `serve`. A missing file, an unknown key or a wrongly typed key stops it at startup with the key and the
+   fix. Edits to the file itself are picked up on the next job.
+4. Back up `station.db`, then run `python station.py rescore`. It clears the quick scores of jobs you haven't applied
+   to, started a CV for or closed, and the model judges them again as it gets to them (about a minute each on a
+   phone). career-ops' scores are kept.
+
+A profile for other roles should also change its job sources' search queries, on the *Job sources* card. The
+profile decides which titles are kept, not what is searched for, and the built-in sources search for data roles.
+
+| Key | What it does |
+|---|---|
+| `wanted_titles` | Regular expressions, joined with `\|` and case-insensitive. Company boards and LinkedIn searches keep only matching titles. |
+| `archetypes` | The role types the model picks from: `id`, `label`, `score` (role fit, 1–5), and optionally `hint` (prompt text) and `disqualify` (the reason a job of that type fails). |
+| `title_disqualifiers` | `patterns` and a `reason`. A matching title fails at once, without the model. |
+| `max_years` | The most years an ad may ask for. More fails, as "asks N+ years". |
+| `locations` | Rules checked in order; the first whose conditions all hold gives the location score. Conditions: `country`, `cities` (one appears in the location), `near_home` (one of `HOME_CITIES`), `mode` (`remote`, `hybrid`, `onsite` or `not stated`) and `sponsored` (the ad offers visa sponsorship). A rule with no conditions matches everything. `says` is the explanation, with `{country}` filled in; `flag` adds a flag. |
+| `pay` | `neutral` (default 3.5), used when the ad states no pay or no rule covers it, and `rules`. The first rule for the ad's `currency` applies; with `floor_by_country`, only in those countries. `floor` fails the job with `floor_reason` when the bottom of the range (`floor_on: "lowest"`, the default) or its top (`"highest"`) is under it. The band with the highest `from` at or under the bottom of the range gives the score; a band's `note` costs half a point. Reasons and notes can use `{salary}`, `{salary_max}`, `{floor}` and `{country}`. |
+| `stacks` | `names`, and `disqualify` or `flag`. Matches when the model reads one of the names as the ad's primary stack. |
+| `flags` | Yes/no questions for the model: `field`, `ask` (its line in the prompt), and `disqualify` or `flag`. A flag is shown on the job and never changes the score. |
+| `ad_language` | `words` and a `reason`. An ad of over 80 words, more than 4% of them from the list, fails. |
+| `always_pass` | Companies, for example where you have a referral. Years and the pay floor don't fail them, and the score is at least 3.5. Title rules, stacks and every other disqualifier still apply. |
+| `weights` | `role`, `pay`, `location` and `cv`: how much each part counts. |
+| `about` | Free text. |
+
+Pay is read by code, not the model. As well as £, € and $ figures, that covers Indian pay in lakhs (`25-40 Lacs PA`,
+`₹ 30–45 LPA`, and `40L-60L` for a job in India) and in rupees (`INR 40,00,000`), so an INR rule works like any
+other. An example for senior backend roles:
+
+```json
+{
+  "about": "Senior backend roles: hybrid in two cities, or Germany with sponsorship",
+  "wanted_titles": ["\\b(backend|platform|software) (engineer|developer)"],
+  "archetypes": [
+    {"id": "backend", "label": "backend engineer", "score": 4.5},
+    {"id": "other_software", "label": "software engineer", "hint": "other software engineering", "score": 3.0},
+    {"id": "not_engineering", "label": "non-engineering", "score": 1.0, "disqualify": "not an engineering role"}],
+  "title_disqualifiers": {"patterns": ["\\b(engineering manager|director|head of|vp)\\b"], "reason": "manager title"},
+  "max_years": 12,
+  "locations": [
+    {"cities": ["Manchester", "Edinburgh"], "mode": "hybrid", "score": 5.0, "says": "hybrid in a target city"},
+    {"cities": ["Manchester", "Edinburgh"], "mode": "not stated", "score": 4.0, "says": "in a target city",
+     "flag": "work mode not stated"},
+    {"country": "Germany", "sponsored": true, "score": 4.0, "says": "in Germany, with visa sponsorship"},
+    {"score": 1.0, "says": "in {country}, outside your targets"}],
+  "pay": {"rules": [{"currency": "GBP", "floor": 60000, "floor_on": "highest", "floor_reason": "pay tops out under £{floor:,}",
+                     "bands": [{"from": 0, "score": 3.5}, {"from": 60000, "score": 4.5}]}]},
+  "stacks": [{"names": ["Java", "Spring Boot"], "disqualify": "Java stack"}],
+  "flags": [{"field": "manages_people", "ask": "true if the role manages a team", "flag": "manages people"}],
+  "ad_language": null,
+  "always_pass": ["Northwind Traders"]
+}
+```
+
+Private extra pages that imported the old constants need their replacements: `wanted_title(title)` for
+`ROLE_TITLE`, `scoring_profile.active()["archetypes"]` for `ARCHETYPES`, `scoring_profile.facts_schema(...)` for
+`FACTS_SCHEMA`, `role_label(id)` for `ROLE`, and `location_rule(job, facts)` for `location_score`.
 
 ### Adding your own page
 
@@ -474,12 +543,15 @@ test suite has a minimal example.
 | `python station.py watchdog` | Starts `serve` if it isn't running (Linux and Termux) |
 | `python station.py collect` | One manual pass of the collectors |
 | `python station.py gmail-login` | One-time read-only Gmail sign-in in the browser, for `GMAIL_AUTH=oauth` |
+| `python station.py rescore` | After a scoring profile change: clears the quick scores of jobs you haven't acted on, so they're judged again |
 | `python worker.py` | One PC worker run (career-ops scoring and CVs) |
 | `python test_station.py` | The test suite: temporary databases and fake servers, no network or model needed |
 
 | File | Role |
 |---|---|
 | `station.py` | The server: collectors, scoring, salary engine, pages and API |
+| `scoring_profile.py` | Loads and checks the scoring profile; builds the model's facts prompt from it |
+| `profiles/uk-data-analyst.json` | The default scoring profile: the rules Station shipped with |
 | `access.py` | Checks the Cloudflare login for an optional public address |
 | `mail_source.py` | Reads Gmail for job alerts and replies, over IMAP or the Gmail API |
 | `monitor.py` | Device and model stats for the Server page |
