@@ -1231,6 +1231,29 @@ for path in ("/jobs", "/jobs?sort=score", "/job/1"):
               for u, h in ((f"http://127.0.0.1:{pub.server_port}", {"Cf-Access-Jwt-Assertion": good}), (base2, {}))]
     assert bodies[0] == bodies[1], path
 pub.shutdown(); pub.server_close(); prv.shutdown(); prv.server_close()
+# --- Indian pay
+for text, cur, want in (("25-40 Lacs PA", "INR", (2500000, 4000000)), ("₹ 30–45 LPA", "INR", (3000000, 4500000)),
+                        ("INR 40,00,000", "INR", (4000000, None)), ("40L-60L", "INR", (4000000, 6000000)),
+                        ("up to 45 LPA", "INR", (None, 4500000)), ("CTC: Rs. 12,00,000 - 18,00,000", "INR", (1200000, 1800000)),
+                        ("LPA: 25 - 30", "INR", (2500000, 3000000)), ("Pay 6.5 lakhs per annum", "GBP", (650000, None)),
+                        ("Package ₹1500000", "INR", (1500000, None))):
+    p = station.inr_pay(text, cur)
+    assert p and (p["lo"], p["hi"], p["cur"], p["per"]) == (*want, "INR", "year"), (text, p)
+    assert station.stated_pay(text, cur) == p, text  # the salary step and the quick score read it too
+for text, cur in (("Carry 40 L of water", "GBP"), ("40L-60L", "GBP"), ("a bonus of 5 lakh", "INR"),
+                  ("We have 40,000 customers", "INR"), ("Rs. 500 voucher", "INR"), ("30-45 lakh raised in funding", "INR"),
+                  ("1 lakh downloads", "INR")):
+    assert station.inr_pay(text, cur) is None and station.stated_pay(text, cur) is None, text
+assert station.inr_pay("₹ 10–8 LPA", "INR") is None  # a range the wrong way round is not pay
+assert station.inr_pay("Earn 20 LPA; senior band 30-45 LPA", "INR")["lo"] == 3000000  # a range beats a single figure
+c.execute("insert or replace into jobs(id, url, alert, seen_at, title, company, location, jd) values('inr1','u','a',?,?,?,?,?)",
+          (station.now(), "Backend Engineer", "Contoso", "Mumbai, Maharashtra, India", "CTC 40L-60L, hybrid."))
+r = c.execute("select * from jobs where id='inr1'").fetchone()
+assert station.job_pay(c, r)["hi"] == 6000000 and json.loads(c.execute("select pay from jobs where id='inr1'").fetchone()[0])["lo"] == 4000000
+c.execute("update jobs set jd='No pay stated.' where id='inr1'")
+assert station.job_pay(c, c.execute("select * from jobs where id='inr1'").fetchone())["lo"] == 4000000  # cached per job
+c.execute("delete from jobs where id='inr1'")
+
 # --- PC worker: career-ops' own pipeline, only this run's files, and no letter means not done
 os.environ.update(STATION_URL="http://x", WORKER_TOKEN="t0ken", CLAUDE_OFF="", CV_BUILDER="")
 import worker

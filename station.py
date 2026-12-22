@@ -1304,6 +1304,54 @@ def labelled_pay(jd, cur):
     return None
 
 
+def not_pay_near(text, start, end):
+    """The figure at text[start:end] is a bonus, funding round, budget and so on: such a word sits just before it in
+    the same sentence, or right after it."""
+    clause = re.split(r"[.;:\n]", text[max(0, start - 60):start])[-1][-35:]
+    return bool(NOT_PAY.search(clause) or re.match(r"\s*(in |of )?" + NOT_PAY.pattern, text[end:end + 25], re.I))
+
+
+LAKH = 100_000
+_LAKH_WORD = r"(?:lakhs?|lacs?|lpa|l\.p\.a\.?)"
+_RUPEE = r"(?:₹|\binr\b|\brs\b\.?)"
+_TO = r"\s*(?:-|–|—|to)\s*"
+INR_LAKHS = re.compile(rf"(?<![\w.,])(?:({_LAKH_WORD})\s*[:\-–]?\s*)?(?:{_RUPEE}\s*)?(\d{{1,3}}(?:\.\d+)?)\s*({_LAKH_WORD}|l)?"
+                       rf"(?:{_TO}(?:{_RUPEE}\s*)?(\d{{1,3}}(?:\.\d+)?)\s*({_LAKH_WORD}|l)?)?(?!\w)", re.I)
+_RUPEES = r"(\d{1,3}(?:,\d{2,3})+|\d{5,8})(?![\d,])"
+INR_RUPEES = re.compile(rf"{_RUPEE}\s*{_RUPEES}(?:{_TO}(?:{_RUPEE}\s*)?{_RUPEES})?", re.I)
+
+
+def inr_figures(text, cur):
+    """(match, low, high) for each Indian pay figure: lakhs ("25-40 Lacs", a bare "40L" only for a job in India) and
+    rupees with a ₹, INR or Rs. sign ("INR 40,00,000")."""
+    out = []
+    for m in INR_LAKHS.finditer(text):
+        before, a, unit_a, b, unit_b = m.groups()
+        units = [u.lower() for u in (before, unit_a, unit_b) if u]
+        if any(u != "l" for u in units) or (units and cur == "INR"):
+            out.append((m, float(a) * LAKH, float(b) * LAKH if b else None))
+    for m in INR_RUPEES.finditer(text):
+        a, b = m.groups()
+        out.append((m, float(a.replace(",", "")), float(b.replace(",", "")) if b else None))
+    return sorted(out, key=lambda x: x[0].start())
+
+
+def inr_pay(text, cur):
+    """Indian yearly pay read by code: {"lo", "hi", "cur": "INR", "per": "year", "text"}, or None. A range beats a single
+    figure; "up to X" has no low end; figures next to bonus/funding/etc. or outside a plausible salary are ignored."""
+    best = None
+    for m, lo, hi in inr_figures(text or "", cur):
+        if not_pay_near(text, m.start(), m.end()) or not plausible(lo, "INR") or (hi and (not plausible(hi, "INR") or hi < lo)):
+            continue
+        up_to = not hi and re.search(r"(up to|upto|max(imum)?)\s*$", text[max(0, m.start() - 20):m.start()], re.I)
+        cand = {"lo": None if up_to else int(lo), "hi": int(hi or lo) if (hi or up_to) else None, "cur": "INR",
+                "per": "year", "text": m.group(0).strip()}
+        if hi:
+            return cand
+        best = best or cand
+    return best
+
+
 def stated_pay(jd, cur="GBP"):
     """The pay an ad states, read by code: {"lo", "hi", "cur", "per", "text"} (yearly), or None. Ranges beat single
     figures; figures next to bonus/funding/etc. are ignored; day and hourly rates are annualised (220 days, 1,800 h)."""
@@ -1325,8 +1373,7 @@ def stated_pay(jd, cur="GBP"):
         elif max(v1, v2 or 0) < 1000:
             continue  # "£45" with no period: not a salary
         lo, hi = v1 * mult, (v2 * mult if v2 else None)
-        clause = re.split(r"[.;:\n]", before)[-1][-35:]  # same sentence, just before the figure
-        if NOT_PAY.search(clause) or re.match(r"\s*(in |of )?" + NOT_PAY.pattern, after, re.I) or not plausible(lo, cur) or (hi and (not plausible(hi, cur) or hi < lo)):
+        if not_pay_near(text, m.start(), m.end()) or not plausible(lo, cur) or (hi and (not plausible(hi, cur) or hi < lo)):
             continue
         up_to = re.search(r"(up to|upto|max(imum)?|to)\s*$", before, re.I) and not hi
         cand = {"lo": None if up_to else int(lo), "hi": int(hi or lo) if (hi or up_to) else None, "cur": cur, "per": per,
@@ -1334,7 +1381,7 @@ def stated_pay(jd, cur="GBP"):
         rank = (2 if hi else 0) + (1 if PAY_WORDS.search(before[-40:]) else 0) + (1 if per == "year" else 0)
         if best is None or rank > best[0]:
             best = (rank, cand)
-    return best[1] if best else labelled_pay(text, cur)
+    return best[1] if best else inr_pay(text, cur) or labelled_pay(text, cur)
 
 
 def job_pay(c, j):
