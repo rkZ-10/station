@@ -1535,7 +1535,10 @@ for text, cur, want in (("25-40 Lacs PA", "INR", (2500000, 4000000)), ("₹ 30�
                         ("Salary: INR 40,00,000", "INR", (4000000, None)), ("40L-60L", "INR", (4000000, 6000000)),
                         ("up to 45 LPA", "INR", (None, 4500000)), ("CTC: Rs. 12,00,000 - 18,00,000", "INR", (1200000, 1800000)),
                         ("LPA: 25 - 30", "INR", (2500000, 3000000)), ("Pay 6.5 lakhs per annum", "GBP", (650000, None)),
-                        ("Package ₹1500000", "INR", (1500000, None)), ("Rs. 12,00,000 p.a.", "INR", (1200000, None))):
+                        ("Package ₹1500000", "INR", (1500000, None)), ("Rs. 12,00,000 p.a.", "INR", (1200000, None)),
+                        ("CTC: 45 lakh", "INR", (4500000, None)), ("Rs 18 lakh per year", "INR", (1800000, None)),
+                        ("INR 40,00,000 per year", "INR", (4000000, None)), ("18 lakh annually", "INR", (1800000, None)),
+                        ("₹40,00,000/yr", "INR", (4000000, None)), ("Benefits: salary 20-30 LPA, health cover", "INR", (2000000, 3000000))):
     p = station.inr_pay(text, cur)
     assert p and (p["lo"], p["hi"], p["cur"], p["per"]) == (*want, "INR", "year"), (text, p)
     assert station.stated_pay(text, cur) == p, text  # the salary step and the quick score read it too
@@ -1544,7 +1547,18 @@ for text, cur in (("Carry 40 L of water", "GBP"), ("40L-60L", "GBP"), ("a bonus 
                   ("1 lakh downloads", "INR"), ("We serve 50 lakh merchants", "INR"), ("Join 10 lakh users", "INR"),
                   ("20 lakh+ downloads", "INR"), ("Insurance cover of 5 lakhs", "INR"), ("INR 40,00,000", "INR"),
                   ("We processed INR 50,00,000 in transactions", "INR"), ("Up to 45 lakh users", "INR"),
-                  ("Pay is discussed later. We serve 50 lakh merchants", "INR")):  # a lone figure needs a pay word
+                  ("Pay is discussed later. We serve 50 lakh merchants", "INR"),
+                  # a pay word elsewhere in the sentence doesn't make a count or an insurance cover into pay
+                  ("Salary is competitive and we serve 50 lakh merchants", "INR"),
+                  ("Salary best in industry, we serve 50 lakh merchants", "INR"),
+                  ("Competitive pay and insurance cover of 5 lakhs for family", "INR"),
+                  ("Package includes health cover of 5 lakhs", "INR"),
+                  ("We built Google Pay features used by 50 lakh merchants", "INR"),
+                  ("Our pay platform serves 10 lakh users", "INR"),
+                  ("Benefits: competitive salary, ESOPs, health insurance cover of 5 lakhs", "INR"),
+                  ("Pay includes medical cover 5 lakh", "INR"),
+                  ("Salary best in industry, rated by 5 lakh reviewers", "INR"),  # the cue sits in another clause
+                  ("Salary is competitive and rated by 5 lakh reviewers", "INR")):  # a lone figure needs a pay word
     assert station.inr_pay(text, cur) is None and station.stated_pay(text, cur) is None, text
 assert station.inr_pay("₹ 10–8 LPA", "INR") is None  # a range the wrong way round is not pay
 assert station.inr_pay("Earn 20 LPA; senior band 30-45 LPA", "INR")["lo"] == 3000000  # a range beats a single figure

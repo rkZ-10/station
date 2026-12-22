@@ -109,6 +109,8 @@ def _check(p, prof):
 def _check_pay(p, pay):
     for i, rule in enumerate(pay["rules"]):
         _check_entry(p, f"pay.rules[{i}]", rule, *ENTRIES["pay.rules"])
+        if any(not isinstance(v, NUMBER) or isinstance(v, bool) for v in (rule.get("floor_by_country") or {}).values()):
+            _fail(p, f"pay.rules[{i}].floor_by_country", "must map each country to a number")
         if rule.get("floor_on", "lowest") not in ("lowest", "highest"):
             _fail(p, f"pay.rules[{i}].floor_on", "must be \"lowest\" or \"highest\"")
         for j, band in enumerate(rule["bands"]):
@@ -138,8 +140,6 @@ def _check_texts(p, prof):
     for i, rule in enumerate((prof.get("pay") or {}).get("rules") or []):
         texts[f"pay.rules[{i}].floor_reason"] = rule.get("floor_reason")
         texts.update({f"pay.rules[{i}].bands[{j}].note": b.get("note") for j, b in enumerate(rule["bands"])})
-        if any(not isinstance(v, NUMBER) or isinstance(v, bool) for v in (rule.get("floor_by_country") or {}).values()):
-            _fail(p, f"pay.rules[{i}].floor_by_country", "must map each country to a number")
     for key, text in texts.items():
         try:
             (text or "").format(**FORMAT_WORDS)

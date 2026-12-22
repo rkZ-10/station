@@ -1447,14 +1447,21 @@ def inr_figures(text, cur):
     return sorted(out, key=lambda x: x[0].start())
 
 
-SENTENCE_END = r"[;\n]|\.(?:\s|$)"  # not the dots inside "p.a." or "Rs."
-PAY_CUE = re.compile(r"\b(?:lpa|l\.p\.a|per annum|p\.?a|ctc|salary|package|compensation|pay)\b", re.I)
+# A clause ends at ; or a line break, a full stop (not the dots inside "p.a." or "Rs."), ", " or "and".
+CLAUSE_END = re.compile(r"[;\n]|\.(?:\s|$)|,\s|\band\b", re.I)
+PAY_CUE = re.compile(r"\b(?:lpa|l\.p\.a|per annum|p\.?a|per year|a year|annual(?:ly)?|yearly|ctc|salary|package|"
+                     r"compensation|pay)\b|/\s?yr\b", re.I)
+COUNT_AFTER = re.compile(r"^\W{0,3}(?:in\s+)?(?:users?|merchants?|customers?|downloads?|installs?|transactions?)\b", re.I)
+COVER_BEFORE = re.compile(r"\b(?:insurance|cover(?:age)?|medical)\W+(?:\w+\W+){0,2}$", re.I)
 
 
 def pay_cued(text, start, end):
-    """A pay word in the figure itself, just after it, or earlier in its sentence: "50 lakh merchants" is not pay."""
-    before = re.split(SENTENCE_END, text[max(0, start - 60):start])[-1]
-    after = re.split(SENTENCE_END, text[end:end + 15])[0]
+    """A pay word in the figure's own clause, and no count or cover around it: "CTC: 45 lakh" is pay; "50 lakh
+    merchants" and "insurance cover of 5 lakhs" are not, even in a sentence that mentions salary."""
+    before = CLAUSE_END.split(text[max(0, start - 60):start])[-1]
+    after = CLAUSE_END.split(text[end:end + 25])[0]
+    if COUNT_AFTER.match(after) or COVER_BEFORE.search(before):
+        return False
     return PAY_CUE.search(before + text[start:end] + after) is not None
 
 
